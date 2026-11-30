@@ -41,18 +41,16 @@ pub enum TargetArchitecture {
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+/// Discriminants are sizes in bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PointerWidth {
-    U32,
-    U64,
+    U32 = 4,
+    U64 = 8,
 }
 
 impl PointerWidth {
     const fn bytes(self) -> usize {
-        match self {
-            Self::U32 => 4,
-            Self::U64 => 8,
-        }
+        self as usize
     }
 }
 
@@ -108,43 +106,35 @@ impl Value {
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+/// Discriminants are sizes in bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum IntegerWidth {
-    U8,
-    U16,
-    U32,
-    U64,
+    U8 = 1,
+    U16 = 2,
+    U32 = 4,
+    U64 = 8,
 }
 
 impl IntegerWidth {
     const fn bytes(self) -> usize {
-        match self {
-            Self::U8 => 1,
-            Self::U16 => 2,
-            Self::U32 => 4,
-            Self::U64 => 8,
-        }
+        self as usize
     }
 }
 
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+/// Discriminants are sizes in bytes.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SignedIntegerWidth {
-    I8,
-    I16,
-    I32,
-    I64,
+    I8 = 1,
+    I16 = 2,
+    I32 = 4,
+    I64 = 8,
 }
 
 impl SignedIntegerWidth {
     const fn bytes(self) -> usize {
-        match self {
-            Self::I8 => 1,
-            Self::I16 => 2,
-            Self::I32 => 4,
-            Self::I64 => 8,
-        }
+        self as usize
     }
 }
 
@@ -440,10 +430,10 @@ pub enum EvaluationErrorCause<E: StdError + 'static> {
     ReadLimitExceeded { actual: usize, limit: usize },
     #[error("memory reads used {actual} bytes, exceeding limit {limit}")]
     ReadByteLimitExceeded { actual: usize, limit: usize },
-    #[error("operation requires an address, but current value is {actual:?}")]
-    AddressRequired { actual: ValueKind },
-    #[error("plan declares {expected:?}, but produced {actual:?}")]
-    ResultKindMismatch {
+    /// A step needs a different kind of input, or the plan produced a
+    /// different kind than it declares.
+    #[error("expected {expected:?} value, but got {actual:?}")]
+    KindMismatch {
         expected: ValueKind,
         actual: ValueKind,
     },
@@ -482,7 +472,7 @@ pub enum EvaluationErrorCause<E: StdError + 'static> {
     #[error("memory access failed")]
     Memory(#[source] E),
     #[error("instruction decoding failed")]
-    Instruction(#[source] InstructionError),
+    Instruction(#[from] InstructionError),
 }
 
 #[derive(Debug, Error, Clone, Eq, PartialEq)]
@@ -498,111 +488,247 @@ pub enum InstructionError {
     AddressOverflow,
 }
 
-impl<E: StdError + 'static> From<InstructionError> for EvaluationErrorCause<E> {
-    fn from(source: InstructionError) -> Self {
-        Self::Instruction(source)
+/// A running total that must stay within its limit.
+struct Budget {
+    used: usize,
+    limit: usize,
+}
+
+impl Budget {
+    const fn new(limit: usize) -> Self {
+        Self { used: 0, limit }
+    }
+
+    /// Adds `amount`, or reports the would-be total via `exceeded(actual, limit)`.
+    fn spend<E: StdError + 'static>(
+        &mut self,
+        amount: usize,
+        exceeded: fn(usize, usize) -> EvaluationErrorCause<E>,
+    ) -> Result<(), EvaluationErrorCause<E>> {
+        let used = self.used.saturating_add(amount);
+        if used > self.limit {
+            return Err(exceeded(used, self.limit));
+        }
+        self.used = used;
+        Ok(())
     }
 }
 
 struct Evaluation<'a, M: ?Sized> {
     memory: &'a M,
     context: TargetContext,
-    limits: Limits,
-    reads: usize,
-    read_bytes: usize,
-    instruction_bytes: usize,
+    reads: Budget,
+    read_bytes: Budget,
+    instruction_bytes: Budget,
 }
 
 impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
+    fn new(memory: &M, context: TargetContext, limits: Limits) -> Evaluation<'_, M> {
+        Evaluation {
+            memory,
+            context,
+            reads: Budget::new(limits.max_reads),
+            read_bytes: Budget::new(limits.max_read_bytes),
+            instruction_bytes: Budget::new(limits.max_instruction_bytes),
+        }
+    }
+
+    fn step(&mut self, value: Value, step: &Step) -> Result<Value, EvaluationErrorCause<M::Error>> {
+        let architecture = self.context.architecture;
+        if let Some(required) = step
+            .required_architecture()
+            .filter(|&required| required != architecture)
+        {
+            return Err(EvaluationErrorCause::UnsupportedArchitecture {
+                required,
+                actual: architecture,
+            });
+        }
+
+        let address = require_address(value);
+        Ok(match *step {
+            Step::Assert(ref assertion) => {
+                if !self.assertion_holds(value, assertion)? {
+                    return Err(EvaluationErrorCause::AssertionFailed {
+                        assertion: assertion.clone(),
+                        value,
+                    });
+                }
+                value
+            }
+            Step::Add { offset } => Value::Address(checked_add_signed(address?, offset)?),
+            Step::ReadPointer { offset, width } => {
+                Value::Address(self.read_pointer(checked_add_signed(address?, offset)?, width)?)
+            }
+            Step::ReadUnsigned { offset, width } => Value::Unsigned(self.read_data(
+                checked_add_signed(address?, offset)?,
+                ReadPurpose::Unsigned,
+                width.bytes(),
+            )?),
+            Step::ReadSigned { offset, width } => {
+                let raw = self.read_data(
+                    checked_add_signed(address?, offset)?,
+                    ReadPurpose::Signed,
+                    width.bytes(),
+                )?;
+                Value::Signed(sign_extend(raw, 8 * width.bytes() as u32))
+            }
+            Step::UnsignedToAddress {} => match value {
+                Value::Unsigned(value) => Value::Address(value),
+                other => {
+                    return Err(EvaluationErrorCause::KindMismatch {
+                        expected: ValueKind::Unsigned,
+                        actual: other.kind(),
+                    })
+                }
+            },
+            Step::X86ResolvePcRelative {
+                displacement_offset,
+                instruction_length,
+            } => {
+                let address = address?;
+                let field = x86_64::pc_relative_field(displacement_offset, instruction_length)
+                    .ok_or(EvaluationErrorCause::InvalidPcRelativeField {
+                        displacement_offset,
+                        instruction_length,
+                    })?;
+                Value::Address(self.resolve_x86_relative(address, field)?)
+            }
+            Step::X86FollowDirectBranch {} => Value::Address(self.follow_x86_branch(address?)?),
+            Step::Arm64ReadImmediate {} => {
+                Value::Signed(aarch64::instruction_immediate(self.read_a64(address?)?)?)
+            }
+            Step::Arm64ResolveImmediateRelative {} => {
+                let address = address?;
+                let immediate = aarch64::instruction_immediate(self.read_a64(address)?)?;
+                Value::Address(checked_add_signed(address, immediate)?)
+            }
+            Step::Arm64ResolvePageOffset { instruction_offset } => {
+                let first_address = checked_add(address?, instruction_offset)?;
+                let first = self.read_a64(first_address)?;
+                let second = self.read_a64(checked_add(first_address, 4)?)?;
+                Value::Address(aarch64::page_pair_target(first_address, first, second)?)
+            }
+            Step::Arm64FollowDirectBranch {} => {
+                let address = address?;
+                Value::Address(aarch64::direct_branch_target(
+                    address,
+                    self.read_a64(address)?,
+                )?)
+            }
+        })
+    }
+
+    fn assertion_holds(
+        &mut self,
+        value: Value,
+        assertion: &Assertion,
+    ) -> Result<bool, EvaluationErrorCause<M::Error>> {
+        let integer = match value {
+            Value::Address(value) | Value::Unsigned(value) => i128::from(value),
+            Value::Signed(value) => i128::from(value),
+        };
+        let address = require_address(value);
+        Ok(match *assertion {
+            Assertion::Aligned(alignment) => {
+                alignment.is_power_of_two() && integer % alignment as i128 == 0
+            }
+            Assertion::IntegerRange { min, max } => {
+                (i128::from(min)..=i128::from(max)).contains(&integer)
+            }
+            Assertion::Readable(len) => {
+                self.require_permission(address?, len, Permission::Read)?;
+                true
+            }
+            Assertion::Writable(len) => {
+                self.require_permission(address?, len, Permission::Write)?;
+                true
+            }
+            Assertion::Executable => {
+                let address = address?;
+                self.require_permission(address, 1, Permission::Execute)?;
+                self.instruction_aligned(address)
+            }
+            Assertion::ModuleRange => self
+                .memory
+                .module_contains(address?)
+                .ok_or(EvaluationErrorCause::UnsupportedAssertion)?,
+            Assertion::InCodeSection => self.code_section()?.contains(&address?),
+            Assertion::InstructionBoundary => {
+                let address = address?;
+                match self.context.architecture {
+                    // Variable-length instructions cannot be proven without decoding.
+                    TargetArchitecture::X86_64 => {
+                        return Err(EvaluationErrorCause::UnsupportedAssertion)
+                    }
+                    TargetArchitecture::Aarch64 => {
+                        self.code_section()?.contains(&address) && self.instruction_aligned(address)
+                    }
+                }
+            }
+            Assertion::StringValue {
+                ref value,
+                encoding,
+            } => self.string_equals(address?, value, encoding)?,
+        })
+    }
+
+    /// Reads into `output`, charging every budget the read counts against.
     fn read(
         &mut self,
         address: u64,
         purpose: ReadPurpose,
         output: &mut [u8],
     ) -> Result<(), EvaluationErrorCause<M::Error>> {
-        if let Some(last_offset) = output.len().checked_sub(1) {
-            let last_offset =
-                u64::try_from(last_offset).map_err(|_| EvaluationErrorCause::AddressOverflow)?;
-            address
-                .checked_add(last_offset)
-                .ok_or(EvaluationErrorCause::AddressOverflow)?;
+        // The range's exclusive end must be addressable.
+        checked_add(address, output.len() as u64)?;
+        if purpose == ReadPurpose::Instruction {
+            self.instruction_bytes
+                .spend(output.len(), |actual, limit| {
+                    EvaluationErrorCause::InstructionByteLimitExceeded { actual, limit }
+                })?;
         }
-        let reads = self
-            .reads
-            .checked_add(1)
-            .ok_or(EvaluationErrorCause::ReadLimitExceeded {
-                actual: usize::MAX,
-                limit: self.limits.max_reads,
+        self.reads
+            .spend(1, |actual, limit| EvaluationErrorCause::ReadLimitExceeded {
+                actual,
+                limit,
             })?;
-        if reads > self.limits.max_reads {
-            return Err(EvaluationErrorCause::ReadLimitExceeded {
-                actual: reads,
-                limit: self.limits.max_reads,
-            });
-        }
-        let read_bytes = self.read_bytes.checked_add(output.len()).ok_or(
-            EvaluationErrorCause::ReadByteLimitExceeded {
-                actual: usize::MAX,
-                limit: self.limits.max_read_bytes,
-            },
-        )?;
-        if read_bytes > self.limits.max_read_bytes {
-            return Err(EvaluationErrorCause::ReadByteLimitExceeded {
-                actual: read_bytes,
-                limit: self.limits.max_read_bytes,
-            });
-        }
+        self.read_bytes.spend(output.len(), |actual, limit| {
+            EvaluationErrorCause::ReadByteLimitExceeded { actual, limit }
+        })?;
         self.memory
             .read_exact(address, purpose, output)
-            .map_err(EvaluationErrorCause::Memory)?;
-        self.reads = reads;
-        self.read_bytes = read_bytes;
-        Ok(())
+            .map_err(EvaluationErrorCause::Memory)
     }
 
-    fn read_instruction(
+    /// Reads an unsigned scalar of `len` (at most 8) bytes stored in `order`.
+    fn read_scalar(
         &mut self,
         address: u64,
-        output: &mut [u8],
-    ) -> Result<(), EvaluationErrorCause<M::Error>> {
-        let used = self.instruction_bytes.checked_add(output.len()).ok_or(
-            EvaluationErrorCause::InstructionByteLimitExceeded {
-                actual: usize::MAX,
-                limit: self.limits.max_instruction_bytes,
-            },
-        )?;
-        if used > self.limits.max_instruction_bytes {
-            return Err(EvaluationErrorCause::InstructionByteLimitExceeded {
-                actual: used,
-                limit: self.limits.max_instruction_bytes,
-            });
-        }
-        self.read(address, ReadPurpose::Instruction, output)?;
-        self.instruction_bytes = used;
-        Ok(())
-    }
-
-    fn read_u32_instruction(
-        &mut self,
-        address: u64,
-    ) -> Result<u32, EvaluationErrorCause<M::Error>> {
-        let mut bytes = [0; 4];
-        self.read_instruction(address, &mut bytes)?;
-        Ok(match self.context.byte_order {
-            ByteOrder::Little => u32::from_le_bytes(bytes),
-            ByteOrder::Big => u32::from_be_bytes(bytes),
-        })
-    }
-
-    fn read_unsigned(
-        &mut self,
-        address: u64,
-        width: IntegerWidth,
+        purpose: ReadPurpose,
+        len: usize,
+        order: ByteOrder,
     ) -> Result<u64, EvaluationErrorCause<M::Error>> {
         let mut bytes = [0; 8];
-        let len = width.bytes();
-        self.read(address, ReadPurpose::Unsigned, &mut bytes[..len])?;
-        Ok(decode_unsigned(&bytes[..len], self.context.byte_order))
+        match order {
+            ByteOrder::Little => {
+                self.read(address, purpose, &mut bytes[..len])?;
+                Ok(u64::from_le_bytes(bytes))
+            }
+            ByteOrder::Big => {
+                self.read(address, purpose, &mut bytes[8 - len..])?;
+                Ok(u64::from_be_bytes(bytes))
+            }
+        }
+    }
+
+    fn read_data(
+        &mut self,
+        address: u64,
+        purpose: ReadPurpose,
+        len: usize,
+    ) -> Result<u64, EvaluationErrorCause<M::Error>> {
+        self.read_scalar(address, purpose, len, self.context.byte_order)
     }
 
     fn read_pointer(
@@ -616,40 +742,43 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
                 target: self.context.pointer_width,
             });
         }
-        let mut bytes = [0; 8];
-        let len = width.bytes();
-        self.read(address, ReadPurpose::Pointer, &mut bytes[..len])?;
-        let pointer = decode_unsigned(&bytes[..len], self.context.byte_order);
-        if pointer == 0 {
-            return Err(EvaluationErrorCause::NullPointer);
+        match self.read_data(address, ReadPurpose::Pointer, width.bytes())? {
+            0 => Err(EvaluationErrorCause::NullPointer),
+            pointer => Ok(pointer),
         }
-        Ok(pointer)
     }
 
-    fn read_signed(
+    /// Reads little-endian x86-64 instruction bytes.
+    fn read_instruction(
         &mut self,
         address: u64,
-        width: SignedIntegerWidth,
-    ) -> Result<i64, EvaluationErrorCause<M::Error>> {
-        let mut bytes = [0; 8];
-        let len = width.bytes();
-        self.read(address, ReadPurpose::Signed, &mut bytes[..len])?;
-        let raw = decode_unsigned(&bytes[..len], self.context.byte_order);
-        Ok(sign_extend(raw, 8 * len as u32))
+        len: usize,
+    ) -> Result<u64, EvaluationErrorCause<M::Error>> {
+        self.read_scalar(address, ReadPurpose::Instruction, len, ByteOrder::Little)
+    }
+
+    /// Reads one A64 instruction word.
+    fn read_a64(&mut self, address: u64) -> Result<u32, EvaluationErrorCause<M::Error>> {
+        let word = self.read_scalar(
+            address,
+            ReadPurpose::Instruction,
+            4,
+            self.context.byte_order,
+        )?;
+        Ok(word as u32)
     }
 
     fn follow_x86_branch(&mut self, address: u64) -> Result<u64, EvaluationErrorCause<M::Error>> {
         let mut next = address;
         let branch = x86_64::decode_direct_branch(|| -> Result<u8, EvaluationErrorCause<_>> {
-            let mut byte = [0];
-            self.read_instruction(next, &mut byte)?;
+            let byte = self.read_instruction(next, 1)?;
             next = checked_add(next, 1)?;
-            Ok(byte[0])
+            Ok(byte as u8)
         })?;
         self.resolve_x86_relative(address, branch)
     }
 
-    /// Resolves a little-endian displacement relative to its instruction's end.
+    /// Resolves a signed displacement relative to its instruction's end.
     fn resolve_x86_relative(
         &mut self,
         address: u64,
@@ -657,74 +786,8 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
     ) -> Result<u64, EvaluationErrorCause<M::Error>> {
         // Validate the full instruction origin before accessing target memory.
         let origin = checked_add(address, field.instruction_length)?;
-        let mut bytes = [0; 8];
-        self.read_instruction(
-            checked_add(address, field.offset)?,
-            &mut bytes[..field.width],
-        )?;
-        let displacement = sign_extend(u64::from_le_bytes(bytes), 8 * field.width as u32);
-        checked_add_signed(origin, displacement)
-    }
-
-    fn assertion_holds(
-        &mut self,
-        value: Value,
-        assertion: &Assertion,
-    ) -> Result<bool, EvaluationErrorCause<M::Error>> {
-        let integer = match value {
-            Value::Address(value) | Value::Unsigned(value) => i128::from(value),
-            Value::Signed(value) => i128::from(value),
-        };
-        match assertion {
-            Assertion::Aligned(alignment) => {
-                return Ok(alignment.is_power_of_two() && integer % *alignment as i128 == 0)
-            }
-            Assertion::IntegerRange { min, max } => {
-                return Ok((i128::from(*min)..=i128::from(*max)).contains(&integer))
-            }
-            _ => {}
-        }
-
-        let address = value
-            .into_address()
-            .map_err(|actual| EvaluationErrorCause::AddressRequired { actual })?;
-        let memory = self.memory;
-        let code_section = || {
-            memory
-                .code_section()
-                .ok_or(EvaluationErrorCause::UnsupportedAssertion)
-        };
-        Ok(match assertion {
-            Assertion::Readable(len) => {
-                self.require_permission(address, *len, Permission::Read)?;
-                true
-            }
-            Assertion::Writable(len) => {
-                self.require_permission(address, *len, Permission::Write)?;
-                true
-            }
-            Assertion::Executable => {
-                self.require_permission(address, 1, Permission::Execute)?;
-                self.instruction_aligned(address)
-            }
-            Assertion::ModuleRange => memory
-                .module_contains(address)
-                .ok_or(EvaluationErrorCause::UnsupportedAssertion)?,
-            Assertion::InCodeSection => code_section()?.contains(&address),
-            Assertion::InstructionBoundary => match self.context.architecture {
-                // Variable-length instructions cannot be proven without decoding.
-                TargetArchitecture::X86_64 => {
-                    return Err(EvaluationErrorCause::UnsupportedAssertion)
-                }
-                TargetArchitecture::Aarch64 => {
-                    code_section()?.contains(&address) && self.instruction_aligned(address)
-                }
-            },
-            Assertion::StringValue { value, encoding } => {
-                self.string_equals(address, value, *encoding)?
-            }
-            Assertion::Aligned(_) | Assertion::IntegerRange { .. } => unreachable!("handled above"),
-        })
+        let raw = self.read_instruction(checked_add(address, field.offset)?, field.width)?;
+        checked_add_signed(origin, sign_extend(raw, 8 * field.width as u32))
     }
 
     fn require_permission(
@@ -733,9 +796,14 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
         len: usize,
         permission: Permission,
     ) -> Result<(), EvaluationErrorCause<M::Error>> {
-        let len = u64::try_from(len).map_err(|_| EvaluationErrorCause::AddressOverflow)?;
-        let end = checked_add(address, len)?;
+        let end = checked_add(address, len as u64)?;
         self.memory.check_permission(address..end, permission)
+    }
+
+    fn code_section(&self) -> Result<Range<u64>, EvaluationErrorCause<M::Error>> {
+        self.memory
+            .code_section()
+            .ok_or(EvaluationErrorCause::UnsupportedAssertion)
     }
 
     fn instruction_aligned(&self, address: u64) -> bool {
@@ -751,13 +819,12 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
         expected: &str,
         encoding: StringEncoding,
     ) -> Result<bool, EvaluationErrorCause<M::Error>> {
-        let mut expected = match encoding {
-            StringEncoding::Utf8 => expected.as_bytes().to_vec(),
-            StringEncoding::Utf16Le => expected.encode_utf16().flat_map(u16::to_le_bytes).collect(),
-        };
-        let terminator = match encoding {
-            StringEncoding::Utf8 => 1,
-            StringEncoding::Utf16Le => 2,
+        let (mut expected, terminator) = match encoding {
+            StringEncoding::Utf8 => (expected.as_bytes().to_vec(), 1),
+            StringEncoding::Utf16Le => (
+                expected.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+                2,
+            ),
         };
         expected.resize(expected.len() + terminator, 0);
 
@@ -784,27 +851,24 @@ fn evaluate<M: PlanMemory + ?Sized>(
             },
         });
     }
-    let mut evaluation = Evaluation {
-        memory,
-        context,
-        limits,
-        reads: 0,
-        read_bytes: 0,
-        instruction_bytes: 0,
-    };
+
+    let mut evaluation = Evaluation::new(memory, context, limits);
     let mut value = Value::Address(start);
     for (step_index, step) in plan.steps.iter().enumerate() {
-        value = evaluate_step(&mut evaluation, value, step).map_err(|cause| EvaluationError {
-            step_index,
-            operation: step.operation(),
-            cause,
-        })?;
+        value = evaluation
+            .step(value, step)
+            .map_err(|cause| EvaluationError {
+                step_index,
+                operation: step.operation(),
+                cause,
+            })?;
     }
+
     if value.kind() != plan.result {
         return Err(EvaluationError {
             step_index: plan.steps.len(),
             operation: Operation::Plan,
-            cause: EvaluationErrorCause::ResultKindMismatch {
+            cause: EvaluationErrorCause::KindMismatch {
                 expected: plan.result,
                 actual: value.kind(),
             },
@@ -813,92 +877,14 @@ fn evaluate<M: PlanMemory + ?Sized>(
     Ok(value)
 }
 
-fn evaluate_step<M: PlanMemory + ?Sized>(
-    evaluation: &mut Evaluation<'_, M>,
-    value: Value,
-    step: &Step,
-) -> Result<Value, EvaluationErrorCause<M::Error>> {
-    if let Some(required) = step.required_architecture() {
-        if evaluation.context.architecture != required {
-            return Err(EvaluationErrorCause::UnsupportedArchitecture {
-                required,
-                actual: evaluation.context.architecture,
-            });
-        }
-    }
-    if let Step::Assert(assertion) = step {
-        if !evaluation.assertion_holds(value, assertion)? {
-            return Err(EvaluationErrorCause::AssertionFailed {
-                assertion: assertion.clone(),
-                value,
-            });
-        }
-        return Ok(value);
-    }
-    if let Step::UnsignedToAddress {} = step {
-        return match value {
-            Value::Unsigned(value) => Ok(Value::Address(value)),
-            other => Err(EvaluationErrorCause::AddressRequired {
-                actual: other.kind(),
-            }),
-        };
-    }
-    let address = value
+/// The address in `value`, for operations that need one.
+fn require_address<E: StdError + 'static>(value: Value) -> Result<u64, EvaluationErrorCause<E>> {
+    value
         .into_address()
-        .map_err(|actual| EvaluationErrorCause::AddressRequired { actual })?;
-    match *step {
-        Step::Assert(_) => unreachable!("handled above"),
-        Step::Add { offset } => Ok(Value::Address(checked_add_signed(address, offset)?)),
-        Step::ReadPointer { offset, width } => Ok(Value::Address(
-            evaluation.read_pointer(checked_add_signed(address, offset)?, width)?,
-        )),
-        Step::ReadUnsigned { offset, width } => Ok(Value::Unsigned(
-            evaluation.read_unsigned(checked_add_signed(address, offset)?, width)?,
-        )),
-        Step::ReadSigned { offset, width } => Ok(Value::Signed(
-            evaluation.read_signed(checked_add_signed(address, offset)?, width)?,
-        )),
-        Step::X86ResolvePcRelative {
-            displacement_offset,
-            instruction_length,
-        } => {
-            let field = x86_64::pc_relative_field(displacement_offset, instruction_length).ok_or(
-                EvaluationErrorCause::InvalidPcRelativeField {
-                    displacement_offset,
-                    instruction_length,
-                },
-            )?;
-            Ok(Value::Address(
-                evaluation.resolve_x86_relative(address, field)?,
-            ))
-        }
-        Step::X86FollowDirectBranch {} => {
-            Ok(Value::Address(evaluation.follow_x86_branch(address)?))
-        }
-        Step::Arm64ReadImmediate {} => Ok(Value::Signed(aarch64::instruction_immediate(
-            evaluation.read_u32_instruction(address)?,
-        )?)),
-        Step::Arm64ResolveImmediateRelative {} => {
-            let immediate =
-                aarch64::instruction_immediate(evaluation.read_u32_instruction(address)?)?;
-            Ok(Value::Address(checked_add_signed(address, immediate)?))
-        }
-        Step::Arm64ResolvePageOffset { instruction_offset } => {
-            let first_address = checked_add(address, instruction_offset)?;
-            let first = evaluation.read_u32_instruction(first_address)?;
-            let second = evaluation.read_u32_instruction(checked_add(first_address, 4)?)?;
-            Ok(Value::Address(aarch64::page_pair_target(
-                first_address,
-                first,
-                second,
-            )?))
-        }
-        Step::Arm64FollowDirectBranch {} => Ok(Value::Address(aarch64::direct_branch_target(
-            address,
-            evaluation.read_u32_instruction(address)?,
-        )?)),
-        Step::UnsignedToAddress {} => unreachable!("handled above"),
-    }
+        .map_err(|actual| EvaluationErrorCause::KindMismatch {
+            expected: ValueKind::Address,
+            actual,
+        })
 }
 
 fn checked_add<E: StdError + 'static>(
@@ -914,29 +900,15 @@ fn checked_add_signed<E: StdError + 'static>(
     address: u64,
     offset: i64,
 ) -> Result<u64, EvaluationErrorCause<E>> {
-    if offset >= 0 {
-        address.checked_add(offset as u64)
-    } else {
-        address.checked_sub(offset.unsigned_abs())
-    }
-    .ok_or(EvaluationErrorCause::AddressOverflow)
+    address
+        .checked_add_signed(offset)
+        .ok_or(EvaluationErrorCause::AddressOverflow)
 }
 
 /// Sign extends the low `bits` bits of `value`.
 pub(crate) fn sign_extend(value: u64, bits: u32) -> i64 {
     let shift = u64::BITS - bits;
     ((value << shift) as i64) >> shift
-}
-
-fn decode_unsigned(bytes: &[u8], order: ByteOrder) -> u64 {
-    match order {
-        ByteOrder::Little => bytes.iter().enumerate().fold(0, |value, (index, byte)| {
-            value | (u64::from(*byte) << (index * 8))
-        }),
-        ByteOrder::Big => bytes
-            .iter()
-            .fold(0, |value, byte| (value << 8) | u64::from(*byte)),
-    }
 }
 
 #[cfg(test)]
@@ -1139,7 +1111,8 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             error.cause,
-            EvaluationErrorCause::AddressRequired {
+            EvaluationErrorCause::KindMismatch {
+                expected: ValueKind::Address,
                 actual: ValueKind::Unsigned
             }
         ));
@@ -1453,7 +1426,8 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             error.cause,
-            EvaluationErrorCause::AddressRequired {
+            EvaluationErrorCause::KindMismatch {
+                expected: ValueKind::Address,
                 actual: ValueKind::Signed
             }
         ));
@@ -1466,7 +1440,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             error.cause,
-            EvaluationErrorCause::ResultKindMismatch {
+            EvaluationErrorCause::KindMismatch {
                 actual: ValueKind::Signed,
                 ..
             }
@@ -1712,7 +1686,7 @@ steps = [
         .unwrap_err();
         assert!(matches!(
             kind.cause,
-            EvaluationErrorCause::ResultKindMismatch { .. }
+            EvaluationErrorCause::KindMismatch { .. }
         ));
 
         let null = run(

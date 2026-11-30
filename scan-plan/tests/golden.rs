@@ -117,8 +117,7 @@ fn cause_name(cause: &EvaluationErrorCause<FixtureMemoryError>) -> &'static str 
         }
         EvaluationErrorCause::ReadLimitExceeded { .. } => "read_limit_exceeded",
         EvaluationErrorCause::ReadByteLimitExceeded { .. } => "read_byte_limit_exceeded",
-        EvaluationErrorCause::AddressRequired { .. } => "address_required",
-        EvaluationErrorCause::ResultKindMismatch { .. } => "result_kind_mismatch",
+        EvaluationErrorCause::KindMismatch { .. } => "kind_mismatch",
         EvaluationErrorCause::AddressOverflow => "address_overflow",
         EvaluationErrorCause::UnsupportedTargetContext { .. } => "unsupported_target_context",
         EvaluationErrorCause::NullPointer => "null_pointer",

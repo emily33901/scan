@@ -124,7 +124,7 @@
         {"read_unsigned": {"offset": 0, "width": "u8"}},
         {"add": {"offset": 1}}
       ] },
-      "expected": { "outcome": "error", "step": 1, "cause": "address_required" }
+      "expected": { "outcome": "error", "step": 1, "cause": "kind_mismatch" }
     },
     {
       "name": "x86 rel32 negative displacement",
@@ -228,7 +228,7 @@
       "raw_match": 4096,
       "memory": [{ "address": 4096, "bytes": [1] }],
       "plan": { "schema_version": 2, "result": "address", "steps": [{"read_unsigned": {"offset": 0, "width": "u8"}}] },
-      "expected": { "outcome": "error", "step": 1, "cause": "result_kind_mismatch" }
+      "expected": { "outcome": "error", "step": 1, "cause": "kind_mismatch" }
     },
     {
       "name": "whole plan step limit",
