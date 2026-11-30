@@ -348,13 +348,13 @@ pub trait PlanMemory {
         destination: &mut [u8],
     ) -> Result<(), Self::Error>;
 
-    /// Succeeds only when every byte of `range` is mapped with `permission`.
-    fn check_permission(
-        &self,
-        _range: Range<u64>,
-        _permission: Permission,
-    ) -> Result<(), EvaluationErrorCause<Self::Error>> {
-        Err(EvaluationErrorCause::UnsupportedAssertion)
+    /// Whether every byte of `range` is mapped with `permission`.
+    ///
+    /// `Some(false)` means the backend could not show the whole range is
+    /// permitted. That includes its own lookup failing or exceeding a bound,
+    /// so a permission assertion fails rather than surfacing a memory error.
+    fn has_permission(&self, _range: Range<u64>, _permission: Permission) -> Option<bool> {
+        None
     }
 
     /// Whether `address` lies in the module this evaluation is scoped to.
@@ -621,18 +621,12 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
             Assertion::IntegerRange { min, max } => {
                 (i128::from(min)..=i128::from(max)).contains(&integer)
             }
-            Assertion::Readable(len) => {
-                self.require_permission(address?, len, Permission::Read)?;
-                true
-            }
-            Assertion::Writable(len) => {
-                self.require_permission(address?, len, Permission::Write)?;
-                true
-            }
+            Assertion::Readable(len) => self.has_permission(address?, len, Permission::Read)?,
+            Assertion::Writable(len) => self.has_permission(address?, len, Permission::Write)?,
             Assertion::Executable => {
                 let address = address?;
-                self.require_permission(address, 1, Permission::Execute)?;
-                self.instruction_aligned(address)
+                self.has_permission(address, 1, Permission::Execute)?
+                    && self.instruction_aligned(address)
             }
             Assertion::ModuleRange => self
                 .memory
@@ -769,14 +763,16 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
         checked_add_signed(origin, sign_extend(raw, 8 * field.width as u32))
     }
 
-    fn require_permission(
+    fn has_permission(
         &self,
         address: u64,
         len: usize,
         permission: Permission,
-    ) -> Result<(), EvaluationErrorCause<M::Error>> {
+    ) -> Result<bool, EvaluationErrorCause<M::Error>> {
         let end = checked_add(address, len as u64)?;
-        self.memory.check_permission(address..end, permission)
+        self.memory
+            .has_permission(address..end, permission)
+            .ok_or(EvaluationErrorCause::UnsupportedAssertion)
     }
 
     fn code_section(&self) -> Result<Range<u64>, EvaluationErrorCause<M::Error>> {
@@ -904,21 +900,13 @@ mod tests {
     impl PlanMemory for TestMemory {
         type Error = TestMemoryError;
 
-        fn check_permission(
-            &self,
-            range: Range<u64>,
-            permission: Permission,
-        ) -> Result<(), EvaluationErrorCause<Self::Error>> {
-            let mapped = BASE..BASE + self.0.len() as u64;
+        fn has_permission(&self, range: Range<u64>, permission: Permission) -> Option<bool> {
             let granted = match permission {
-                Permission::Read => mapped,
+                Permission::Read => BASE..BASE + self.0.len() as u64,
                 Permission::Execute => BASE..BASE + CODE_LEN,
                 Permission::Write => 0..0,
             };
-            if range.start >= granted.start && range.end <= granted.end {
-                return Ok(());
-            }
-            Err(EvaluationErrorCause::Memory(TestMemoryError))
+            Some(range.start >= granted.start && range.end <= granted.end)
         }
 
         fn module_contains(&self, address: u64) -> Option<bool> {

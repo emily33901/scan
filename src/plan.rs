@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use scan_plan::{EvaluationErrorCause, Permission, PlanMemory, ReadPurpose};
+use scan_plan::{Permission, PlanMemory, ReadPurpose};
 
 use crate::memory::{
     Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, MemoryError,
@@ -62,23 +62,20 @@ impl<'a, 'scope, M: DirectMemoryAccess + ?Sized> ScopedPlanMemory<'a, 'scope, M>
 impl<M: DirectMemoryAccess + ?Sized> PlanMemory for ScopedPlanMemory<'_, '_, M> {
     type Error = MemoryError;
 
-    fn check_permission(
-        &self,
-        range: Range<u64>,
-        permission: Permission,
-    ) -> Result<(), EvaluationErrorCause<MemoryError>> {
+    /// Unmapped, denied, unrepresentable, and region-limited ranges all answer `false`.
+    fn has_permission(&self, range: Range<u64>, permission: Permission) -> Option<bool> {
         let access = match permission {
             Permission::Read => Access::READ,
             Permission::Write => Access::WRITE,
             Permission::Execute => Access::EXECUTE,
         };
-        checked_address(range.start)
+        let permitted = checked_address(range.start)
             .and_then(|start| AddressRange::from_bounds(start, checked_address(range.end)?))
             .and_then(|range| {
                 self.scope
                     .check_range(range, access, self.max_regions_per_read)
-            })
-            .map_err(EvaluationErrorCause::Memory)
+            });
+        Some(permitted.is_ok())
     }
 
     fn module_contains(&self, address: u64) -> Option<bool> {
@@ -118,8 +115,8 @@ mod tests {
     use crate::memory::{with_direct_memory_scope, MemoryRegion, ModuleId, RegionKind};
     use crate::module::{ImageFormat, SectionKind};
     use scan_plan::{
-        Assertion, ByteOrder, IntegerWidth, Limits, Plan, PointerWidth, Step, TargetArchitecture,
-        TargetContext, Value, ValueKind,
+        Assertion, ByteOrder, EvaluationErrorCause, IntegerWidth, Limits, Plan, PointerWidth, Step,
+        TargetArchitecture, TargetContext, Value, ValueKind,
     };
 
     const BASE: Address = Address::new(0x1000);
@@ -241,7 +238,7 @@ mod tests {
         assert!(check(plan_module, 0, Assertion::Readable(0x20)).is_ok());
         assert!(matches!(
             check(plan_module, 0, Assertion::Readable(0x21)),
-            Err(EvaluationErrorCause::Memory(_))
+            Err(EvaluationErrorCause::AssertionFailed { .. })
         ));
         assert!(check(plan_module, 0, Assertion::Writable(1)).is_err());
         assert!(matches!(
