@@ -2,7 +2,7 @@ pub mod thunk;
 
 use std::{
     collections::HashMap,
-    mem::{align_of, size_of},
+    mem::size_of,
     sync::{
         atomic::{AtomicPtr, Ordering},
         LazyLock,
@@ -10,9 +10,11 @@ use std::{
 };
 
 use crate::{
-    function::{ExecutableAddress, FunctionError},
-    memory::{Access, Address, AddressRange, MemoryMap, ProcessMemory, DEFAULT_MAX_REGIONS},
-    vtable::{discover, CxxAbi, DiscoveredVTable, VTableError, VTableSpec},
+    function::FunctionError,
+    memory::{
+        Access, Address, AddressRange, MemoryError, MemoryMap, ProcessMemory, DEFAULT_MAX_REGIONS,
+    },
+    vtable::{discover, CxxAbi, DiscoveredVTable, VTableError, VTableSlot},
 };
 use parking_lot::Mutex;
 use thiserror::Error;
@@ -20,19 +22,10 @@ use thunk::{
     DispatchControl, ThunkablePostHook, ThunkablePreHook, TrampolineError, TrampolineStorage,
 };
 
-/// Operation being performed on the object's atomic vptr cell.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HookMemoryOperation {
-    ReadVptr,
-    WriteVptr,
-}
+const WORD: usize = size_of::<*const ()>();
 
 #[derive(Debug, Error)]
 pub enum HookError {
-    #[error("{what} pointer is null")]
-    NullPointer { what: &'static str },
-    #[error("{what} pointer {address:#x} is not pointer-aligned")]
-    MisalignedPointer { what: &'static str, address: usize },
     #[error("vtable slot {slot} is outside table length {len}")]
     SlotOutOfRange { slot: usize, len: usize },
     #[error("vtable slot {slot} on instance {instance:#x} is already hooked")]
@@ -47,12 +40,11 @@ pub enum HookError {
     JitCompilation(String),
     #[error("failed to finalize trampoline: {0}")]
     JitFinalization(String),
-    #[error("failed to validate the object vptr for {operation:?} at {address}")]
+    #[error("object vptr at {address} failed validation")]
     Memory {
-        operation: HookMemoryOperation,
         address: Address,
         #[source]
-        source: crate::memory::MemoryError,
+        source: MemoryError,
     },
     #[error("vtable discovery failed: {0}")]
     VTable(#[from] VTableError),
@@ -79,7 +71,43 @@ fn current_abi() -> HookResult<CxxAbi> {
     CxxAbi::native().ok_or(HookError::UnsupportedTarget)
 }
 
-#[derive(Debug)]
+/// Loads the vptr of `instance` after checking that its cell is a readable,
+/// writable, pointer-aligned word and that it holds a non-null, aligned table.
+///
+/// # Safety
+///
+/// `instance` must denote a live vptr cell compatible with
+/// `AtomicPtr<*const ()>` whenever its mapping passes the checks.
+unsafe fn load_vptr(instance: *mut ()) -> HookResult<*const *const ()> {
+    let address = Address::new(instance as usize);
+    let vptr_error = |source| HookError::Memory { address, source };
+
+    address
+        .require_non_null()
+        .and_then(|address| address.require_alignment(WORD))
+        .and_then(|address| address.checked_range(WORD))
+        .and_then(|cell| {
+            ProcessMemory::new().check_range(
+                cell,
+                Access::READ | Access::WRITE,
+                DEFAULT_MAX_REGIONS,
+            )
+        })
+        .map_err(vptr_error)?;
+    // SAFETY: the caller guarantees that `instance` denotes a live, atomic-
+    // compatible vptr cell, and the checks above establish that it is aligned
+    // and currently readable and writable.
+    let cell = unsafe { &*instance.cast::<AtomicPtr<*const ()>>() };
+    let table = cell.load(Ordering::Acquire).cast_const();
+
+    Address::new(table as usize)
+        .require_non_null()
+        .and_then(|table| table.require_alignment(WORD))
+        .map_err(vptr_error)?;
+    Ok(table)
+}
+
+#[derive(Clone, Debug)]
 struct ClonedVtable {
     storage: Box<[*const ()]>,
     prefix_entries: usize,
@@ -87,28 +115,23 @@ struct ClonedVtable {
 
 impl ClonedVtable {
     fn from_discovered(discovered: &DiscoveredVTable) -> Self {
-        let prefix_entries = discovered.prefix().len();
-        let mut storage = Vec::with_capacity(prefix_entries + discovered.entries().len());
-        storage.extend(discovered.prefix().iter().map(|&word| word as *const ()));
-        storage.extend(
-            discovered
-                .entries()
-                .iter()
-                .map(|entry| entry.address().get() as *const ()),
-        );
+        let prefix = discovered.prefix().iter().map(|&word| word as *const ());
+        let entries = discovered
+            .entries()
+            .iter()
+            .map(|entry| entry.address().get() as *const ());
         Self {
-            storage: storage.into_boxed_slice(),
-            prefix_entries,
+            storage: prefix.chain(entries).collect(),
+            prefix_entries: discovered.prefix().len(),
         }
     }
 
     fn address_point(&self) -> *const *const () {
-        // SAFETY: construction always reserves `prefix_entries` elements first.
-        unsafe { self.storage.as_ptr().add(self.prefix_entries) }
+        self.storage[self.prefix_entries..].as_ptr()
     }
 
-    fn function_entry_mut(&mut self, index: usize) -> &mut *const () {
-        &mut self.storage[self.prefix_entries + index]
+    fn set_entry(&mut self, slot: VTableSlot, function: *const ()) {
+        self.storage[self.prefix_entries + slot.index()] = function;
     }
 }
 
@@ -117,11 +140,9 @@ impl ClonedVtable {
 /// through an old vptr or trampoline.
 struct InstanceState {
     instance: *mut (),
-    original_table: *const *const (),
-    original_entries: Box<[ExecutableAddress]>,
-    baseline: ClonedVtable,
+    discovered: DiscoveredVTable,
     generations: Vec<ClonedVtable>,
-    slots: HashMap<usize, Box<dyn DispatchControl>>,
+    slots: HashMap<VTableSlot, Box<dyn DispatchControl>>,
 }
 
 // SAFETY: raw addresses in `InstanceState` refer to process-lifetime hook state
@@ -130,98 +151,52 @@ struct InstanceState {
 unsafe impl Send for InstanceState {}
 
 impl InstanceState {
-    unsafe fn get_table<M: MemoryMap + ?Sized>(
-        instance: *const (),
-        map: &M,
-    ) -> HookResult<*const *const ()> {
-        validate_pointer(instance as usize, "instance")?;
-        let address = Address::new(instance as usize);
-        let range = address
-            .checked_range(size_of::<*const *const ()>())
-            .map_err(|source| HookError::Memory {
-                operation: HookMemoryOperation::ReadVptr,
-                address,
-                source,
-            })?;
-        map.check_range(range, Access::READ, DEFAULT_MAX_REGIONS)
-            .map_err(|source| HookError::Memory {
-                operation: HookMemoryOperation::ReadVptr,
-                address,
-                source,
-            })?;
-        map.check_range(range, Access::WRITE, DEFAULT_MAX_REGIONS)
-            .map_err(|source| HookError::Memory {
-                operation: HookMemoryOperation::WriteVptr,
-                address,
-                source,
-            })?;
-        // SAFETY: the caller guarantees that `instance` denotes a live,
-        // correctly aligned `AtomicPtr` vptr cell. The checks above establish
-        // that its full storage is currently readable and writable.
-        let cell = unsafe { &*(instance as *const AtomicPtr<*const ()>) };
-        let table = cell.load(Ordering::Acquire).cast_const();
-        validate_pointer(table as usize, "vtable")?;
-        Ok(table)
-    }
-
-    unsafe fn new(
-        instance: *mut (),
-        requested_slot: usize,
-        code_section: AddressRange,
-    ) -> HookResult<Self> {
-        let memory = ProcessMemory::new();
-        // Confirm up front that publication through the object's atomic vptr is
-        // permitted. Discovery separately copies every foreign word into owned
-        // storage before any hook state is published.
+    unsafe fn new(instance: *mut (), code_section: AddressRange) -> HookResult<Self> {
         // SAFETY: `new` inherits the caller's live, aligned, atomic-vptr-cell
         // contract and forwards the same instance address unchanged.
-        let original_table = unsafe { Self::get_table(instance, &memory)? };
-        let spec = VTableSpec {
-            abi: current_abi()?,
-            slot: requested_slot,
-            code_section,
-        };
-        let object = Address::new(instance as usize);
-        // SAFETY: the caller guarantees that the vptr, ABI prefix, and examined
+        let table = unsafe { load_vptr(instance)? };
+        let abi = current_abi()?;
+        // SAFETY: the caller guarantees that the ABI prefix and examined
         // entries remain valid and stable while discovery copies them.
-        let discovered = unsafe { memory.with_scope(|scope| discover(scope, object, spec)) }?;
-        if discovered.address_point().get() != original_table as usize {
-            return Err(HookError::VptrConflict {
-                expected: original_table as usize,
-                actual: discovered.address_point().get(),
-            });
-        }
+        let discovered = unsafe {
+            ProcessMemory::new().with_scope(|scope| {
+                discover(scope, Address::new(table as usize), abi, code_section)
+            })
+        }?;
         Ok(Self {
             instance,
-            original_table,
-            original_entries: discovered.entries().into(),
-            baseline: ClonedVtable::from_discovered(&discovered),
+            discovered,
             generations: Vec::new(),
             slots: HashMap::new(),
         })
     }
 
-    /// Routes `index` through a new trampoline by publishing a new table
+    /// Routes `slot` through a new trampoline by publishing a new table
     /// generation. Every foreign table read was completed when this instance
     /// was first discovered; later installs clone only owned generations.
     unsafe fn install(
         &mut self,
-        index: usize,
+        slot: VTableSlot,
         make_dispatch: impl FnOnce(*const ()) -> Box<dyn DispatchControl>,
     ) -> HookResult<()> {
-        if self.slots.contains_key(&index) {
+        if self.slots.contains_key(&slot) {
             return Err(HookError::DuplicateHook {
                 instance: self.instance as usize,
-                slot: index,
+                slot: slot.index(),
             });
         }
-        ensure_range(index, self.original_entries.len())?;
+        let entries = self.discovered.entries();
+        let Some(&original) = entries.get(slot.index()) else {
+            return Err(HookError::SlotOutOfRange {
+                slot: slot.index(),
+                len: entries.len(),
+            });
+        };
 
         let expected = self.latest_table();
-        let memory = ProcessMemory::new();
         // SAFETY: the public contract keeps the same object's atomic vptr cell
         // live, aligned, mapped, and synchronized throughout installation.
-        let actual = unsafe { Self::get_table(self.instance, &memory)? };
+        let actual = unsafe { load_vptr(self.instance)? };
         if actual != expected {
             return Err(HookError::VptrConflict {
                 expected: expected as usize,
@@ -229,46 +204,41 @@ impl InstanceState {
             });
         }
 
-        let original_entry = self.original_entries[index];
         // SAFETY: the installation contract keeps each captured original
         // function loaded and stable while hooks can dispatch through it.
-        unsafe { memory.with_scope(|scope| original_entry.revalidate_scope(scope)) }.map_err(
-            |source| HookError::Function {
-                slot: index,
-                address: original_entry.address(),
+        unsafe { ProcessMemory::new().with_scope(|scope| original.revalidate_scope(scope)) }
+            .map_err(|source| HookError::Function {
+                slot: slot.index(),
+                address: original.address(),
                 source,
-            },
-        )?;
+            })?;
 
-        let context = make_dispatch(original_entry.address().get() as *const ());
+        let context = make_dispatch(original.address().get() as *const ());
         let trampoline = TrampolineStorage::global()
             .map_err(map_trampoline_error)?
             .make_trampoline(&*context)
             .map_err(map_trampoline_error)?;
-        let mut generation = self.next_generation();
-        *generation.function_entry_mut(index) = trampoline;
+        let mut generation = self
+            .generations
+            .last()
+            .cloned()
+            .unwrap_or_else(|| ClonedVtable::from_discovered(&self.discovered));
+        generation.set_entry(slot, trampoline);
 
         // Reserve before publishing so bookkeeping cannot fail afterwards.
         self.generations.reserve(1);
         self.slots.reserve(1);
         self.compare_exchange_vptr(expected, generation.address_point())?;
         self.generations.push(generation);
-        self.slots.insert(index, context);
+        self.slots.insert(slot, context);
         Ok(())
     }
 
     fn latest_table(&self) -> *const *const () {
-        self.generations
-            .last()
-            .map_or(self.original_table, ClonedVtable::address_point)
-    }
-
-    fn next_generation(&self) -> ClonedVtable {
-        let current = self.generations.last().unwrap_or(&self.baseline);
-        ClonedVtable {
-            storage: current.storage.clone(),
-            prefix_entries: current.prefix_entries,
-        }
+        self.generations.last().map_or(
+            self.discovered.address_point().get() as *const *const (),
+            ClonedVtable::address_point,
+        )
     }
 
     fn compare_exchange_vptr(
@@ -276,12 +246,10 @@ impl InstanceState {
         expected: *const *const (),
         replacement: *const *const (),
     ) -> HookResult<()> {
-        // DEFERRED(vmthook): this relies on aligned pointer atomicity when foreign
-        // callers load the vptr non-atomically; Rust cannot formally model that race.
         // SAFETY: `InstanceState` is created only under the hook installation
         // contract, which keeps this live, aligned vptr cell valid for atomic
         // publication for process lifetime.
-        let cell = unsafe { &*(self.instance as *const AtomicPtr<*const ()>) };
+        let cell = unsafe { &*self.instance.cast::<AtomicPtr<*const ()>>() };
         cell.compare_exchange(
             expected.cast_mut(),
             replacement.cast_mut(),
@@ -296,38 +264,12 @@ impl InstanceState {
     }
 }
 
-fn ensure_range(index: usize, max: usize) -> HookResult<()> {
-    if index >= max {
-        return Err(HookError::SlotOutOfRange {
-            slot: index,
-            len: max,
-        });
-    }
-
-    Ok(())
-}
-
-fn validate_pointer(address: usize, description: &'static str) -> HookResult<()> {
-    if address == 0 {
-        return Err(HookError::NullPointer { what: description });
-    }
-    if address % align_of::<*const ()>() != 0 {
-        return Err(HookError::MisalignedPointer {
-            what: description,
-            address,
-        });
-    }
-    Ok(())
-}
-
 /// Hooked instances keyed by object address.
-// DEFERRED(vmthook): this registry is process-global only within one linked
-// copy of scan; coordinate it across dylibs if scan is linked more than once.
 static INSTANCES: LazyLock<Mutex<HashMap<usize, InstanceState>>> = LazyLock::new(Default::default);
 
 unsafe fn install<T: 'static>(
     instance: *mut T,
-    index: usize,
+    slot: VTableSlot,
     code_section: AddressRange,
     make_dispatch: impl FnOnce(*const ()) -> Box<dyn DispatchControl>,
 ) -> HookResult<()> {
@@ -335,20 +277,20 @@ unsafe fn install<T: 'static>(
     let mut instances = INSTANCES.lock();
     if let Some(state) = instances.get_mut(&key) {
         // SAFETY: delegated from the public installers.
-        return unsafe { state.install(index, make_dispatch) };
+        return unsafe { state.install(slot, make_dispatch) };
     }
 
     // SAFETY: delegated from the public installers.
-    let mut state = unsafe { InstanceState::new(instance.cast(), index, code_section)? };
+    let mut state = unsafe { InstanceState::new(instance.cast(), code_section)? };
     instances.reserve(1);
     // SAFETY: delegated from the public installers.
-    unsafe { state.install(index, make_dispatch)? };
+    unsafe { state.install(slot, make_dispatch)? };
     instances.insert(key, state);
     Ok(())
 }
 
-/// Installs a pre-hook on `instance`'s vtable slot `index`, which runs before
-/// the captured original function.
+/// Installs a pre-hook on `instance`'s vtable `slot`, which runs before the
+/// captured original function.
 ///
 /// Hooks live for the rest of the process. The original is invoked exactly
 /// once, even if the pre-hook panics. A panic permanently disables the
@@ -381,21 +323,16 @@ unsafe fn install<T: 'static>(
 /// before the copied offset-to-top and typeinfo words. During installation,
 /// host vptr access must either be quiescent or use atomic operations
 /// compatible with scan's atomic load and compare-exchange.
-///
-/// DEFERRED(vmthook): replace `&T` with an honest raw-pointer API before
-/// permitting concurrent or reentrant handlers.
-/// DEFERRED(vmthook): support extended Itanium negative vtable entries after
-/// introducing a validated, caller-supplied prefix extent.
 pub unsafe fn install_pre_hook<R: 'static, T: 'static, Args: 'static>(
     instance: *mut T,
-    index: usize,
+    slot: VTableSlot,
     code_section: AddressRange,
     f: impl ThunkablePreHook<R, T, Args>,
 ) -> HookResult<()> {
     // SAFETY: installation validated `original` as the executable vtable entry
     // for this advertised hook ABI; the rest of the contract is the caller's.
     unsafe {
-        install(instance, index, code_section, |original| {
+        install(instance, slot, code_section, |original| {
             f.into_dispatch(original)
         })
     }
@@ -419,14 +356,14 @@ pub unsafe fn install_pre_hook<R: 'static, T: 'static, Args: 'static>(
 /// must satisfy the hooked method's foreign ABI and semantic contract.
 pub unsafe fn install_post_hook<R: Copy + 'static, T: 'static, Args: 'static>(
     instance: *mut T,
-    index: usize,
+    slot: VTableSlot,
     code_section: AddressRange,
     f: impl ThunkablePostHook<R, T, Args>,
 ) -> HookResult<()> {
     // SAFETY: installation validated `original` as the executable vtable entry
     // for this advertised hook ABI; the rest of the contract is the caller's.
     unsafe {
-        install(instance, index, code_section, |original| {
+        install(instance, slot, code_section, |original| {
             f.into_dispatch(original)
         })
     }
@@ -438,41 +375,29 @@ mod tests {
     use std::{ptr, sync::atomic::AtomicU32, sync::Arc};
 
     #[test]
-    fn rejects_slot_at_or_beyond_table_length() {
-        assert!(ensure_range(2, 2).is_err());
-        assert!(ensure_range(3, 2).is_err());
-        assert!(ensure_range(1, 2).is_ok());
-    }
-
-    #[test]
-    fn rejects_null_and_misaligned_pointers() {
-        assert!(matches!(
-            validate_pointer(0, "test"),
-            Err(HookError::NullPointer { what: "test" })
-        ));
-        assert!(matches!(
-            validate_pointer(1, "test"),
-            Err(HookError::MisalignedPointer {
-                what: "test",
-                address: 1
-            })
-        ));
-    }
-
-    #[test]
-    fn vptr_validation_preserves_the_memory_error_source() {
-        let address = usize::MAX - (usize::MAX % align_of::<*const ()>());
-        let memory = ProcessMemory::new();
-        let error = unsafe { InstanceState::get_table(address as *const (), &memory) }.unwrap_err();
-
-        assert!(matches!(
-            error,
-            HookError::Memory {
-                operation: HookMemoryOperation::ReadVptr,
-                source: crate::memory::MemoryError::AddressOverflow,
-                ..
-            }
-        ));
+    fn vptr_cell_must_be_non_null_aligned_and_representable() {
+        let cases = [
+            (0, MemoryError::NullAddress),
+            (
+                1,
+                MemoryError::Misaligned {
+                    address: Address::new(1),
+                    alignment: WORD,
+                },
+            ),
+            (
+                usize::MAX - (usize::MAX % WORD),
+                MemoryError::AddressOverflow,
+            ),
+        ];
+        for (instance, expected) in cases {
+            let error = unsafe { load_vptr(instance as *mut ()) }.unwrap_err();
+            assert!(
+                matches!(&error, HookError::Memory { address, source }
+                    if address.get() == instance && *source == expected),
+                "{error:?}"
+            );
+        }
     }
 
     #[repr(C)]
@@ -505,7 +430,7 @@ mod tests {
             ptr::null(),
         ]);
         let layout = Box::leak(layout.into_boxed_slice());
-        let vptr = unsafe { layout.as_ptr().add(prefix) };
+        let vptr = layout[prefix..].as_ptr();
         Box::into_raw(Box::new(HookTarget {
             vptr,
             calls: AtomicU32::new(0),
@@ -522,6 +447,18 @@ mod tests {
         let start = *functions.iter().min().unwrap();
         let end = *functions.iter().max().unwrap() + 1;
         AddressRange::from_bounds(Address::new(start), Address::new(end)).unwrap()
+    }
+
+    /// Installs a pre-hook that does nothing on `slot`.
+    unsafe fn install_noop(target: *mut HookTarget, slot: usize) -> HookResult<()> {
+        unsafe {
+            install_pre_hook::<u32, _, _>(
+                target,
+                VTableSlot::new(slot),
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
     }
 
     unsafe fn call_slot(target: *mut HookTarget, slot: usize, value: u32) -> u32 {
@@ -542,16 +479,10 @@ mod tests {
     #[test]
     fn multiple_slots_publish_immutable_generations() {
         let target = leak_target();
-        unsafe {
-            install_pre_hook::<u32, _, _>(target, 0, code_section(), |_: &HookTarget, _: u32| {})
-        }
-        .unwrap();
+        unsafe { install_noop(target, 0) }.unwrap();
         let first_vptr = unsafe { (*target).vptr };
         let original_slot_one = unsafe { *first_vptr.add(1) };
-        unsafe {
-            install_pre_hook::<u32, _, _>(target, 1, code_section(), |_: &HookTarget, _: u32| {})
-        }
-        .unwrap();
+        unsafe { install_noop(target, 1) }.unwrap();
         let second_vptr = unsafe { (*target).vptr };
 
         assert_ne!(first_vptr, second_vptr);
@@ -569,7 +500,7 @@ mod tests {
         unsafe {
             install_post_hook::<u32, _, _>(
                 target,
-                0,
+                VTableSlot::new(0),
                 code_section(),
                 |this: &HookTarget, value: u32, original_result: u32| {
                     assert_eq!(this.calls.load(Ordering::Relaxed), 1);
@@ -589,10 +520,7 @@ mod tests {
     fn later_installs_use_the_owned_discovery_snapshot() {
         let target = leak_target();
         let original_table = unsafe { (*target).vptr };
-        unsafe {
-            install_pre_hook::<u32, _, _>(target, 0, code_section(), |_: &HookTarget, _: u32| {})
-        }
-        .unwrap();
+        unsafe { install_noop(target, 0) }.unwrap();
 
         // The original table is foreign writable storage in this fixture. A
         // later install must not use this changed word as its captured original.
@@ -602,10 +530,7 @@ mod tests {
                 .add(1)
                 .write(replacement_one as *const ())
         };
-        unsafe {
-            install_pre_hook::<u32, _, _>(target, 1, code_section(), |_: &HookTarget, _: u32| {})
-        }
-        .unwrap();
+        unsafe { install_noop(target, 1) }.unwrap();
 
         assert_eq!(unsafe { call_slot(target, 1, 2) }, 22);
     }
@@ -613,14 +538,8 @@ mod tests {
     #[test]
     fn duplicate_slot_is_rejected() {
         let target = leak_target();
-        unsafe {
-            install_pre_hook::<u32, _, _>(target, 0, code_section(), |_: &HookTarget, _: u32| {})
-        }
-        .unwrap();
-        let error = unsafe {
-            install_pre_hook::<u32, _, _>(target, 0, code_section(), |_: &HookTarget, _: u32| {})
-        }
-        .unwrap_err();
+        unsafe { install_noop(target, 0) }.unwrap();
+        let error = unsafe { install_noop(target, 0) }.unwrap_err();
         assert!(matches!(error, HookError::DuplicateHook { slot: 0, .. }));
     }
 
@@ -628,21 +547,15 @@ mod tests {
     fn concurrent_duplicate_installation_has_one_winner() {
         let target = leak_target() as usize;
         let start = Arc::new(std::sync::Barrier::new(3));
-        let mut threads = Vec::new();
-        for _ in 0..2 {
-            let start = Arc::clone(&start);
-            threads.push(std::thread::spawn(move || {
-                start.wait();
-                unsafe {
-                    install_pre_hook::<u32, _, _>(
-                        target as *mut HookTarget,
-                        0,
-                        code_section(),
-                        |_: &HookTarget, _: u32| {},
-                    )
-                }
-            }));
-        }
+        let threads: Vec<_> = (0..2)
+            .map(|_| {
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    unsafe { install_noop(target as *mut HookTarget, 0) }
+                })
+            })
+            .collect();
         start.wait();
         let results: Vec<_> = threads
             .into_iter()
@@ -662,14 +575,11 @@ mod tests {
     fn failed_first_install_leaves_no_managed_instance() {
         let target = leak_target();
         let original = unsafe { (*target).vptr };
-        let error = unsafe {
-            install_pre_hook::<u32, _, _>(target, 2, code_section(), |_: &HookTarget, _: u32| {})
-        }
-        .unwrap_err();
+        let error = unsafe { install_noop(target, 2) }.unwrap_err();
 
         assert!(matches!(
             error,
-            HookError::VTable(VTableError::SlotOutOfRange { .. })
+            HookError::SlotOutOfRange { slot: 2, len: 2 }
         ));
         assert_eq!(unsafe { (*target).vptr }, original);
         assert!(!INSTANCES.lock().contains_key(&(target as usize)));
@@ -684,7 +594,7 @@ mod tests {
             unsafe {
                 install_pre_hook::<u32, _, _>(
                     target,
-                    0,
+                    VTableSlot::new(0),
                     code_section(),
                     |this: &HookTarget, _: u32| {
                         this.calls.fetch_add(100, Ordering::Relaxed);
@@ -703,10 +613,7 @@ mod tests {
     #[test]
     fn dispatch_does_not_lock_registry() {
         let target = leak_target();
-        unsafe {
-            install_pre_hook::<u32, _, _>(target, 0, code_section(), |_: &HookTarget, _: u32| {})
-        }
-        .unwrap();
+        unsafe { install_noop(target, 0) }.unwrap();
         let _registry_guard = INSTANCES.lock();
         assert_eq!(unsafe { call_slot(target, 0, 4) }, 14);
     }
@@ -715,17 +622,11 @@ mod tests {
     fn publication_conflict_leaves_foreign_vptr_unchanged() {
         let target = leak_target();
         let original = unsafe { (*target).vptr };
-        unsafe {
-            install_pre_hook::<u32, _, _>(target, 0, code_section(), |_: &HookTarget, _: u32| {})
-        }
-        .unwrap();
+        unsafe { install_noop(target, 0) }.unwrap();
         let first_generation = unsafe { (*target).vptr };
         unsafe { (*target).vptr = original };
 
-        let error = unsafe {
-            install_pre_hook::<u32, _, _>(target, 1, code_section(), |_: &HookTarget, _: u32| {})
-        }
-        .unwrap_err();
+        let error = unsafe { install_noop(target, 1) }.unwrap_err();
 
         assert!(matches!(error, HookError::VptrConflict { .. }));
         assert_eq!(unsafe { (*target).vptr }, original);

@@ -19,6 +19,4 @@ pub use scan_plan;
 mod vmthook;
 
 pub use vmthook::thunk::{AsCraneliftAbi, ThunkablePostHook, ThunkablePreHook};
-pub use vmthook::{
-    install_post_hook, install_pre_hook, HookError, HookMemoryOperation, HookResult,
-};
+pub use vmthook::{install_post_hook, install_pre_hook, HookError, HookResult};

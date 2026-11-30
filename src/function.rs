@@ -12,8 +12,7 @@ use std::mem::{align_of, size_of};
 use thiserror::Error;
 
 use crate::memory::{
-    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, MemoryError, MemoryMap,
-    ModuleId,
+    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, MemoryError, ModuleId,
 };
 use crate::module::{LoadedModule, Section};
 
@@ -51,7 +50,6 @@ impl ExecutablePolicy {
     pub fn for_executable_section(
         module: &LoadedModule,
         section: &Section,
-        address: Address,
     ) -> Result<Self, FunctionError> {
         let belongs_to_module = module
             .sections
@@ -69,17 +67,9 @@ impl ExecutablePolicy {
                 range: section.range,
             });
         }
-        if !section.range.contains(address) {
-            return Err(FunctionError::AddressOutsideSection {
-                address,
-                module: module.id,
-                range: section.range,
-            });
-        }
         Ok(Self::ExecutableSection(ExecutableSectionPolicy {
             module: module.id,
             range: section.range,
-            address,
         }))
     }
 }
@@ -90,7 +80,6 @@ impl ExecutablePolicy {
 pub struct ExecutableSectionPolicy {
     module: ModuleId,
     range: AddressRange,
-    address: Address,
 }
 
 /// An address that satisfied an executable policy when last validated.
@@ -110,8 +99,9 @@ impl ExecutableAddress {
         address: Address,
         policy: ExecutablePolicy,
     ) -> Result<Self, FunctionError> {
-        validate(scope.memory(), address, policy)?;
-        Ok(Self { address, policy })
+        let executable = Self { address, policy };
+        executable.revalidate_scope(scope)?;
+        Ok(executable)
     }
 
     pub const fn address(self) -> Address {
@@ -123,54 +113,21 @@ impl ExecutableAddress {
         &self,
         scope: &DirectMemoryScope<'_, M>,
     ) -> Result<(), FunctionError> {
-        validate(scope.memory(), self.address, self.policy)
-    }
-}
+        let address = self
+            .address
+            .require_non_null()?
+            .require_alignment(EXECUTABLE_ADDRESS_ALIGNMENT)?;
+        scope.check_range(address.checked_range(1)?, Access::EXECUTE, 1)?;
 
-fn validate(
-    memory: &(impl MemoryMap + ?Sized),
-    address: Address,
-    policy: ExecutablePolicy,
-) -> Result<(), FunctionError> {
-    address
-        .require_non_null()
-        .map_err(|source| FunctionError::Memory { source })?;
-    address
-        .require_alignment(EXECUTABLE_ADDRESS_ALIGNMENT)
-        .map_err(|source| FunctionError::Memory { source })?;
-
-    let region = memory
-        .region_containing(address)
-        .map_err(|source| FunctionError::Memory { source })?;
-    if !region.contains(address) || region.range.end() <= address {
-        return Err(FunctionError::Memory {
-            source: MemoryError::NonProgressingRegion { address },
-        });
-    }
-    if !region.access.contains(Access::EXECUTE) {
-        return Err(FunctionError::Memory {
-            source: MemoryError::PermissionDenied {
-                address,
-                required: Access::EXECUTE,
-                actual: region.access,
-            },
-        });
-    }
-
-    match policy {
-        ExecutablePolicy::AnyExecutable => Ok(()),
-        ExecutablePolicy::ExecutableSection(section)
-            if section.address == address && section.range.contains(address) =>
-        {
-            Ok(())
-        }
-        ExecutablePolicy::ExecutableSection(section) => {
-            Err(FunctionError::ExecutableSectionMismatch {
-                address,
-                expected_module: section.module,
-                range: section.range,
-                authorized: section.address,
-            })
+        match self.policy {
+            ExecutablePolicy::ExecutableSection(section) if !section.range.contains(address) => {
+                Err(FunctionError::AddressOutsideSection {
+                    address,
+                    module: section.module,
+                    range: section.range,
+                })
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -255,39 +212,13 @@ impl<Signature> From<ExecutableAddress> for FunctionAddress<Signature> {
     }
 }
 
-/// A pointer-sized slot index in a virtual-function table.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
-#[repr(transparent)]
-pub struct VTableSlot(usize);
-
-impl VTableSlot {
-    pub const fn new(index: usize) -> Self {
-        Self(index)
-    }
-
-    pub fn from_byte_offset(offset: usize) -> Result<Self, FunctionError> {
-        let pointer_width = size_of::<usize>();
-        if offset % pointer_width != 0 {
-            return Err(FunctionError::InvalidVTableOffset {
-                offset,
-                pointer_width,
-            });
-        }
-        Ok(Self(offset / pointer_width))
-    }
-
-    pub const fn index(self) -> usize {
-        self.0
-    }
-}
-
 /// Failures while validating or representing callable addresses.
 #[derive(Clone, Debug, Error, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum FunctionError {
     #[error("executable-address memory validation failed")]
     Memory {
-        #[source]
+        #[from]
         source: MemoryError,
     },
 
@@ -298,15 +229,6 @@ pub enum FunctionError {
         range: AddressRange,
     },
 
-    #[error(
-        "executable-section policy for module {expected_module:?} authorizes {authorized} in {range:?}, not requested address {address}"
-    )]
-    ExecutableSectionMismatch {
-        address: Address,
-        expected_module: ModuleId,
-        range: AddressRange,
-        authorized: Address,
-    },
     #[error("range {range:?} is not the selected section of module {module:?}")]
     SectionNotInModule {
         module: ModuleId,
@@ -317,8 +239,6 @@ pub enum FunctionError {
         module: ModuleId,
         range: AddressRange,
     },
-    #[error("vtable byte offset {offset} is not divisible by pointer width {pointer_width}")]
-    InvalidVTableOffset { offset: usize, pointer_width: usize },
 
     #[error(
         "callable signature layout ({size} bytes, alignment {alignment}) does not match pointer layout ({pointer_size} bytes, alignment {pointer_alignment})"
@@ -334,57 +254,28 @@ pub enum FunctionError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{MemoryRegion, PlatformOperation, RegionKind};
+    use crate::memory::testing::FakeMemory;
+    use crate::memory::{with_direct_memory_scope, RegionKind};
     use crate::module::{ImageFormat, SectionKind};
     use std::path::PathBuf;
 
-    #[derive(Clone, Copy)]
-    struct TestMemory {
-        region: MemoryRegion,
-    }
+    const IMAGE: Address = Address::new(0x1_0000);
+    const IN_TEXT: Address = Address::new(0x1_0100);
 
-    impl MemoryMap for TestMemory {
-        fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError> {
-            if self.region.contains(address) {
-                Ok(self.region)
-            } else {
-                Err(MemoryError::Unmapped { address })
-            }
-        }
-    }
-
-    impl DirectMemoryAccess for TestMemory {
-        unsafe fn read_bytes_into(
-            &self,
-            _address: Address,
-            _output: &mut [u8],
-        ) -> Result<(), MemoryError> {
-            Err(MemoryError::UnsupportedPlatform {
-                operation: PlatformOperation::Read,
-            })
-        }
-
-        unsafe fn write_bytes_from(
-            &self,
-            _address: Address,
-            _bytes: &[u8],
-        ) -> Result<(), MemoryError> {
-            Err(MemoryError::UnsupportedPlatform {
-                operation: PlatformOperation::Write,
-            })
-        }
+    fn image() -> AddressRange {
+        IMAGE.checked_range(0x1000).unwrap()
     }
 
     fn scoped<R>(
-        memory: &TestMemory,
-        operation: impl FnOnce(&DirectMemoryScope<'_, TestMemory>) -> R,
+        memory: &FakeMemory,
+        operation: impl FnOnce(&DirectMemoryScope<'_, FakeMemory>) -> R,
     ) -> R {
-        // SAFETY: the test backend performs no copies.
-        unsafe { crate::memory::with_direct_memory_scope(memory, |scope| operation(scope)) }
+        // SAFETY: FakeMemory copies only from its own synthetic storage.
+        unsafe { with_direct_memory_scope(memory, |scope| operation(scope)) }
     }
 
     fn validated(
-        memory: &TestMemory,
+        memory: &FakeMemory,
         address: Address,
         policy: ExecutablePolicy,
     ) -> Result<ExecutableAddress, FunctionError> {
@@ -393,24 +284,27 @@ mod tests {
         })
     }
 
-    fn memory(access: Access, kind: RegionKind, module: Option<ModuleId>) -> TestMemory {
-        TestMemory {
-            region: MemoryRegion {
-                range: AddressRange::new(Address::new(0x1_0000), 0x1000).unwrap(),
+    /// Maps the whole fixture image as one region with `access`.
+    fn memory(access: Access) -> FakeMemory {
+        let memory = FakeMemory::new();
+        memory
+            .map(
+                IMAGE,
+                vec![0; image().len()],
                 access,
-                kind,
-                module,
-            },
-        }
+                RegionKind::Private,
+                None,
+            )
+            .unwrap();
+        memory
     }
 
-    fn parsed_module(module: ModuleId) -> LoadedModule {
-        let image = AddressRange::new(Address::new(0x1_0000), 0x1000).unwrap();
+    fn parsed_module() -> LoadedModule {
         LoadedModule {
-            id: module,
+            id: ModuleId(7),
             path: PathBuf::from("fixture"),
-            image,
-            mapped_ranges: vec![image],
+            image: image(),
+            mapped_ranges: vec![image()],
             format: ImageFormat::Pe,
             sections: vec![Section {
                 name: ".text".to_owned(),
@@ -423,29 +317,21 @@ mod tests {
 
     #[test]
     fn default_policy_accepts_private_executable_memory() {
-        let memory = memory(Access::READ | Access::EXECUTE, RegionKind::Private, None);
-        let result = validated(&memory, Address::new(0x1_0100), ExecutablePolicy::default());
-        assert!(result.is_ok());
+        let memory = memory(Access::READ | Access::EXECUTE);
+        assert!(validated(&memory, IN_TEXT, ExecutablePolicy::default()).is_ok());
     }
 
     #[test]
     fn validation_rejects_null_and_non_executable_addresses() {
-        let memory = memory(Access::READ, RegionKind::Private, None);
-        let null = validated(&memory, Address::NULL, ExecutablePolicy::AnyExecutable);
-        assert!(matches!(
-            null,
+        let memory = memory(Access::READ);
+        assert_eq!(
+            validated(&memory, Address::NULL, ExecutablePolicy::AnyExecutable),
             Err(FunctionError::Memory {
                 source: MemoryError::NullAddress
             })
-        ));
-
-        let denied = validated(
-            &memory,
-            Address::new(0x1_0100),
-            ExecutablePolicy::AnyExecutable,
         );
         assert!(matches!(
-            denied,
+            validated(&memory, IN_TEXT, ExecutablePolicy::AnyExecutable),
             Err(FunctionError::Memory {
                 source: MemoryError::PermissionDenied { .. }
             })
@@ -453,73 +339,47 @@ mod tests {
     }
 
     #[test]
-    fn section_policy_checks_current_region_metadata() {
-        let module = ModuleId(7);
-        let parsed = parsed_module(module);
-        let address = Address::new(0x1_0100);
-        let section_policy =
-            ExecutablePolicy::for_executable_section(&parsed, &parsed.sections[0], address)
-                .unwrap();
+    fn section_policy_requires_membership_in_the_section() {
+        let parsed = parsed_module();
+        let policy =
+            ExecutablePolicy::for_executable_section(&parsed, &parsed.sections[0]).unwrap();
         // Production mapping backends do not need to synthesize module IDs or
         // classify mappings as images for copied module proof to remain useful.
-        let memory = memory(Access::EXECUTE, RegionKind::Shared, None);
-        assert!(validated(&memory, address, section_policy).is_ok());
+        let memory = memory(Access::EXECUTE);
+        assert!(validated(&memory, IN_TEXT, policy).is_ok());
 
-        let wrong_address = Address::new(0x1_0110);
-        let wrong = validated(&memory, wrong_address, section_policy);
-        assert!(matches!(
-            wrong,
-            Err(FunctionError::ExecutableSectionMismatch { .. })
-        ));
+        let outside = Address::new(0x1_0200);
+        assert!(validated(&memory, outside, ExecutablePolicy::AnyExecutable).is_ok());
+        assert_eq!(
+            validated(&memory, outside, policy),
+            Err(FunctionError::AddressOutsideSection {
+                address: outside,
+                module: ModuleId(7),
+                range: parsed.sections[0].range,
+            })
+        );
     }
 
     #[test]
     fn arbitrary_private_range_cannot_be_mislabeled_as_a_module_section() {
-        let module = ModuleId(7);
-        let parsed = parsed_module(module);
+        let parsed = parsed_module();
         let copied_section = parsed.sections[0].clone();
         assert!(matches!(
-            ExecutablePolicy::for_executable_section(
-                &parsed,
-                &copied_section,
-                Address::new(0x1_0100)
-            ),
+            ExecutablePolicy::for_executable_section(&parsed, &copied_section),
             Err(FunctionError::SectionNotInModule { .. })
         ));
-
-        let section_address = Address::new(0x1_0100);
-        let policy =
-            ExecutablePolicy::for_executable_section(&parsed, &parsed.sections[0], section_address)
-                .unwrap();
-        let production_shaped = memory(Access::EXECUTE, RegionKind::Private, None);
-        assert!(validated(&production_shaped, section_address, policy).is_ok());
     }
 
     #[test]
     fn revalidation_observes_lost_execute_permission() {
-        let executable = memory(Access::EXECUTE, RegionKind::Private, None);
-        let address = validated(
-            &executable,
-            Address::new(0x1_0100),
-            ExecutablePolicy::AnyExecutable,
-        )
-        .unwrap();
-        let stale = memory(Access::READ, RegionKind::Private, None);
+        let memory = memory(Access::EXECUTE);
+        let address = validated(&memory, IN_TEXT, ExecutablePolicy::AnyExecutable).unwrap();
+        memory.set_access(IN_TEXT, Access::READ).unwrap();
         assert!(matches!(
-            scoped(&stale, |scope| address.revalidate_scope(scope)),
+            scoped(&memory, |scope| address.revalidate_scope(scope)),
             Err(FunctionError::Memory {
                 source: MemoryError::PermissionDenied { .. }
             })
-        ));
-    }
-
-    #[test]
-    fn vtable_offsets_must_be_pointer_aligned() {
-        let width = size_of::<usize>();
-        assert_eq!(VTableSlot::from_byte_offset(width * 3).unwrap().index(), 3);
-        assert!(matches!(
-            VTableSlot::from_byte_offset(width + 1),
-            Err(FunctionError::InvalidVTableOffset { .. })
         ));
     }
 
@@ -527,14 +387,9 @@ mod tests {
     fn function_address_records_signature_without_claiming_an_abi() {
         type Callback = unsafe extern "C" fn(usize) -> usize;
 
-        let memory = memory(Access::EXECUTE, RegionKind::Private, None);
-        let executable = validated(
-            &memory,
-            Address::new(0x1_0100),
-            ExecutablePolicy::AnyExecutable,
-        )
-        .unwrap();
+        let memory = memory(Access::EXECUTE);
+        let executable = validated(&memory, IN_TEXT, ExecutablePolicy::AnyExecutable).unwrap();
         let function = FunctionAddress::<Callback>::new(executable);
-        assert_eq!(function.address(), Address::new(0x1_0100));
+        assert_eq!(function.address(), IN_TEXT);
     }
 }
