@@ -21,9 +21,9 @@ pub enum TrampolineError {
     #[error("failed to initialize the trampoline JIT: {0}")]
     Initialization(String),
     #[error("failed to compile a trampoline")]
-    Compilation(#[source] ModuleError),
+    Compilation(#[source] Box<ModuleError>),
     #[error("failed to finalize a trampoline")]
-    Finalization(#[source] ModuleError),
+    Finalization(#[source] Box<ModuleError>),
 }
 
 mod sealed {
@@ -361,13 +361,13 @@ impl TrampolineStorage {
 
         let function = module
             .declare_anonymous_function(&ctx.func.signature)
-            .map_err(TrampolineError::Compilation)?;
+            .map_err(|error| TrampolineError::Compilation(Box::new(error)))?;
         module
             .define_function(function, &mut ctx)
-            .map_err(TrampolineError::Compilation)?;
+            .map_err(|error| TrampolineError::Compilation(Box::new(error)))?;
         module
             .finalize_definitions()
-            .map_err(TrampolineError::Finalization)?;
+            .map_err(|error| TrampolineError::Finalization(Box::new(error)))?;
         Ok(module.get_finalized_function(function).cast())
     }
 }

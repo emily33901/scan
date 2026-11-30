@@ -40,7 +40,7 @@ pub enum HookError {
         #[source]
         source: MemoryError,
     },
-    #[error("vtable discovery failed: {0}")]
+    #[error("vtable discovery failed")]
     VTable(#[from] VTableError),
     #[error("original function in slot {slot} at {address} failed revalidation")]
     Function {
