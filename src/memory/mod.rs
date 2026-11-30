@@ -539,12 +539,6 @@ pub mod testing;
 pub mod read;
 pub use read::{ReadError, ReadLimits};
 
-pub mod chain;
-pub use chain::{
-    Assertion, ChainError, ChainLimits, ChainOperation, ChainStep, ChainValue, ChainValueKind,
-    PointerChain,
-};
-
 pub mod span;
 pub use span::{EmptySpanPolicy, ForeignSpan, ForeignSpanError, ForeignVectorLayout};
 

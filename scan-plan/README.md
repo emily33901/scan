@@ -30,6 +30,6 @@ steps = [
 ]
 ```
 
-Scan's `MethodStep` compatibility API exposes both new actions. Portable `Plan`
-evaluation and scan's scoped memory adapter share the same evaluator, typed
-results, limits, and error reporting.
+Scan evaluates plans against live process memory through
+`scan::plan::ScopedPlanMemory`, sharing the same evaluator, typed results,
+limits, and error reporting.

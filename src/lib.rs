@@ -9,8 +9,8 @@
 
 pub mod function;
 pub mod memory;
-pub mod method;
 pub mod module;
+pub mod plan;
 pub mod vtable;
 
 /// The canonical, portable plan model and evaluator.

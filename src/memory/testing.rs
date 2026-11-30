@@ -14,12 +14,6 @@ pub enum FakeOperation {
     Write,
 }
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum MutationTiming {
-    Before,
-    After,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AccessLogEntry {
     pub operation: FakeOperation,
@@ -47,21 +41,11 @@ struct Partial {
     ordinal: usize,
     bytes: usize,
 }
-#[derive(Clone, Debug)]
-struct Mutation {
-    operation: FakeOperation,
-    ordinal: usize,
-    timing: MutationTiming,
-    address: Address,
-    bytes: Vec<u8>,
-}
-
 #[derive(Debug, Default)]
 struct State {
     regions: Vec<Region>,
     failures: Vec<Failure>,
     partials: Vec<Partial>,
-    mutations: Vec<Mutation>,
     log: Vec<AccessLogEntry>,
     counts: [usize; 3],
 }
@@ -138,24 +122,6 @@ impl State {
             cursor = Address::new(cursor.get() + count);
         }
     }
-    fn mutate(
-        &mut self,
-        operation: FakeOperation,
-        ordinal: usize,
-        timing: MutationTiming,
-    ) -> Result<(), MemoryError> {
-        let changes: Vec<_> = self
-            .mutations
-            .iter()
-            .filter(|m| m.operation == operation && m.ordinal == ordinal && m.timing == timing)
-            .map(|m| (m.address, m.bytes.clone()))
-            .collect();
-        for (address, bytes) in changes {
-            self.check(address.checked_range(bytes.len())?, Access::empty())?;
-            self.copy_in(address, &bytes);
-        }
-        Ok(())
-    }
     fn failure(&self, op: FakeOperation, n: usize) -> Option<MemoryError> {
         self.failures
             .iter()
@@ -229,17 +195,6 @@ impl FakeMemory {
             bytes,
         )
     }
-    pub fn with_region(
-        self,
-        start: Address,
-        bytes: impl Into<Vec<u8>>,
-        access: Access,
-        kind: RegionKind,
-        module: Option<ModuleId>,
-    ) -> Result<Self, MemoryError> {
-        self.map(start, bytes, access, kind, module)?;
-        Ok(self)
-    }
     pub fn fail_on(
         &self,
         operation: FakeOperation,
@@ -273,31 +228,8 @@ impl FakeMemory {
         });
         Ok(())
     }
-    pub fn mutate_on(
-        &self,
-        operation: FakeOperation,
-        ordinal: usize,
-        timing: MutationTiming,
-        address: Address,
-        bytes: impl Into<Vec<u8>>,
-    ) -> Result<(), MemoryError> {
-        valid_ordinal(ordinal)?;
-        let bytes = bytes.into();
-        address.checked_range(bytes.len())?;
-        self.state.lock().mutations.push(Mutation {
-            operation,
-            ordinal,
-            timing,
-            address,
-            bytes,
-        });
-        Ok(())
-    }
     pub fn access_log(&self) -> Vec<AccessLogEntry> {
         self.state.lock().log.clone()
-    }
-    pub fn clear_access_log(&self) {
-        self.state.lock().log.clear();
     }
     pub fn snapshot(&self, address: Address, len: usize) -> Result<Vec<u8>, MemoryError> {
         let range = address.checked_range(len)?;
@@ -312,54 +244,46 @@ impl FakeMemory {
         let mut state = self.state.lock();
         state.check(range, Access::READ)?;
         let n = state.begin(FakeOperation::Read, address, output.len());
-        state.mutate(FakeOperation::Read, n, MutationTiming::Before)?;
-        let result = if let Some(error) = state.failure(FakeOperation::Read, n) {
-            Err(error)
-        } else if let Some(actual) = state.partial(FakeOperation::Read, n) {
-            if actual >= output.len() {
-                Err(MemoryError::InvalidValue {
-                    context: "partial read byte count",
-                })
-            } else {
-                state.copy_out(address, &mut output[..actual]);
-                Err(MemoryError::PartialRead {
-                    expected: output.len(),
-                    actual,
-                })
-            }
-        } else {
+        if let Some(error) = state.failure(FakeOperation::Read, n) {
+            return Err(error);
+        }
+        let Some(actual) = state.partial(FakeOperation::Read, n) else {
             state.copy_out(address, output);
-            Ok(())
+            return Ok(());
         };
-        state.mutate(FakeOperation::Read, n, MutationTiming::After)?;
-        result
+        if actual >= output.len() {
+            return Err(MemoryError::InvalidValue {
+                context: "partial read byte count",
+            });
+        }
+        state.copy_out(address, &mut output[..actual]);
+        Err(MemoryError::PartialRead {
+            expected: output.len(),
+            actual,
+        })
     }
     fn write(&self, address: Address, bytes: &[u8]) -> Result<(), MemoryError> {
         let range = address.checked_range(bytes.len())?;
         let mut state = self.state.lock();
         state.check(range, Access::WRITE)?;
         let n = state.begin(FakeOperation::Write, address, bytes.len());
-        state.mutate(FakeOperation::Write, n, MutationTiming::Before)?;
-        let result = if let Some(error) = state.failure(FakeOperation::Write, n) {
-            Err(error)
-        } else if let Some(actual) = state.partial(FakeOperation::Write, n) {
-            if actual >= bytes.len() {
-                Err(MemoryError::InvalidValue {
-                    context: "partial write byte count",
-                })
-            } else {
-                state.copy_in(address, &bytes[..actual]);
-                Err(MemoryError::PartialWrite {
-                    expected: bytes.len(),
-                    actual,
-                })
-            }
-        } else {
+        if let Some(error) = state.failure(FakeOperation::Write, n) {
+            return Err(error);
+        }
+        let Some(actual) = state.partial(FakeOperation::Write, n) else {
             state.copy_in(address, bytes);
-            Ok(())
+            return Ok(());
         };
-        state.mutate(FakeOperation::Write, n, MutationTiming::After)?;
-        result
+        if actual >= bytes.len() {
+            return Err(MemoryError::InvalidValue {
+                context: "partial write byte count",
+            });
+        }
+        state.copy_in(address, &bytes[..actual]);
+        Err(MemoryError::PartialWrite {
+            expected: bytes.len(),
+            actual,
+        })
     }
 }
 
@@ -377,18 +301,13 @@ impl MemoryMap for FakeMemory {
     fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError> {
         let mut state = self.state.lock();
         let n = state.begin(FakeOperation::Query, address, 1);
-        state.mutate(FakeOperation::Query, n, MutationTiming::Before)?;
-        let result = state
+        let region = state
             .region(address)
             .map(|r| r.metadata)
-            .ok_or(MemoryError::Unmapped { address })
-            .and_then(|region| {
-                state
-                    .failure(FakeOperation::Query, n)
-                    .map_or(Ok(region), Err)
-            });
-        state.mutate(FakeOperation::Query, n, MutationTiming::After)?;
-        result
+            .ok_or(MemoryError::Unmapped { address })?;
+        state
+            .failure(FakeOperation::Query, n)
+            .map_or(Ok(region), Err)
     }
 }
 impl DirectMemoryAccess for FakeMemory {
@@ -408,23 +327,26 @@ impl DirectMemoryAccess for FakeMemory {
 mod tests {
     use super::*;
     fn fixture() -> FakeMemory {
-        FakeMemory::new()
-            .with_region(
+        let memory = FakeMemory::new();
+        memory
+            .map(
                 Address::new(0x1000),
                 [1, 2, 3],
                 Access::READ | Access::WRITE,
                 RegionKind::Private,
                 Some(ModuleId(7)),
             )
-            .unwrap()
-            .with_region(
+            .unwrap();
+        memory
+            .map(
                 Address::new(0x1003),
                 [4, 5, 6],
                 Access::READ | Access::WRITE,
                 RegionKind::Image,
                 None,
             )
-            .unwrap()
+            .unwrap();
+        memory
     }
     #[test]
     fn maps_metadata_and_rejects_invalid_regions() {
@@ -543,30 +465,6 @@ mod tests {
                 context: "query script"
             })
         );
-    }
-    #[test]
-    fn mutations_run_before_and_after_an_operation() {
-        let m = fixture();
-        m.mutate_on(
-            FakeOperation::Read,
-            1,
-            MutationTiming::Before,
-            Address::new(0x1000),
-            [9],
-        )
-        .unwrap();
-        m.mutate_on(
-            FakeOperation::Read,
-            1,
-            MutationTiming::After,
-            Address::new(0x1000),
-            [7],
-        )
-        .unwrap();
-        let mut b = [0];
-        m.read(Address::new(0x1000), &mut b).unwrap();
-        assert_eq!(b, [9]);
-        assert_eq!(m.snapshot(Address::new(0x1000), 1).unwrap(), [7]);
     }
     #[test]
     fn permissions_gaps_zero_lengths_and_configuration_are_checked() {
