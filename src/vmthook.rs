@@ -18,11 +18,9 @@ use crate::memory::FaultContainedProcessMemory;
 #[cfg(feature = "fault-contained")]
 use crate::vtable::discover_fault_contained;
 use crate::{
-    function::{ExecutableAddress, ExecutablePolicy, FunctionError},
-    memory::{Access, Address, MemoryMap, ProcessMemory, DEFAULT_MAX_REGIONS},
-    vtable::{
-        discover_direct, CxxAbi, DiscoveredVTable, VTableError, VTableSpec, VTableTerminator,
-    },
+    function::{ExecutableAddress, FunctionError},
+    memory::{Access, Address, AddressRange, MemoryMap, ProcessMemory, DEFAULT_MAX_REGIONS},
+    vtable::{discover_direct, CxxAbi, DiscoveredVTable, VTableError, VTableSpec},
 };
 use parking_lot::Mutex;
 use thiserror::Error;
@@ -35,19 +33,18 @@ static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookOptions {
     pub name: Option<String>,
-    pub max_vtable_slots: usize,
     pub discovery: HookDiscovery,
-    /// Evidence accepted as the end of the vtable during its first copy.
-    pub vtable_terminator: VTableTerminator,
+    /// Code section holding the hooked class's virtual functions. The first
+    /// vtable word pointing outside it ends the table during its first copy.
+    pub code_section: AddressRange,
 }
 
-impl Default for HookOptions {
-    fn default() -> Self {
+impl HookOptions {
+    pub fn new(code_section: AddressRange) -> Self {
         Self {
             name: None,
-            max_vtable_slots: 4096,
             discovery: HookDiscovery::Direct,
-            vtable_terminator: VTableTerminator::Null,
+            code_section,
         }
     }
 }
@@ -85,16 +82,8 @@ pub enum HookError {
     UnreadableVtable { address: usize },
     #[error("{what} address arithmetic overflow")]
     AddressOverflow { what: &'static str },
-    #[error("vtable has no null terminator within the {max_slots}-slot limit")]
-    TerminatorLimit { max_slots: usize },
-    #[error("max_vtable_slots must be between 1 and {hard_limit}, got {requested}")]
-    InvalidSlotLimit { requested: usize, hard_limit: usize },
-    #[error("vtable mapping boundary reached at slot {slot} before its null terminator")]
-    TerminatorMappingBoundary { slot: usize },
     #[error("vtable ABI prefix at {address:#x} is unreadable")]
     InvalidPrefix { address: usize },
-    #[error("could not reserve owned storage for {requested} vtable words")]
-    VtableAllocation { requested: usize },
     #[error("original function in slot {slot} is null")]
     NullOriginal { slot: usize },
     #[error("original function in slot {slot} at {address:#x} is not executable")]
@@ -335,13 +324,11 @@ impl InstanceState {
         // contract and forwards the same instance address unchanged.
         let original_table = unsafe { Self::get_table(instance, &memory)? };
         let abi = current_abi()?;
-        let spec = VTableSpec::new(
+        let spec = VTableSpec {
             abi,
-            requested_slot,
-            options.max_vtable_slots,
-            ExecutablePolicy::default(),
-        )
-        .with_terminator(options.vtable_terminator);
+            slot: requested_slot,
+            code_section: options.code_section,
+        };
         let object = Address::new(instance as usize);
         let discovered = match options.discovery {
             // SAFETY: the caller guarantees that the vptr, ABI prefix, and
@@ -534,11 +521,12 @@ impl HookFunction {
     pub unsafe fn new_pre<R: 'static, T: 'static, Args: 'static>(
         instance: *mut T,
         index: usize,
+        code_section: AddressRange,
         f: impl ThunkablePreHook<R, T, Args>,
     ) -> HookResult<Self> {
         // SAFETY: this function imposes the same contract as the delegated
         // configurable constructor and forwards every argument unchanged.
-        unsafe { Self::new_pre_with_options(instance, index, f, HookOptions::default()) }
+        unsafe { Self::new_pre_with_options(instance, index, f, HookOptions::new(code_section)) }
     }
 
     /// Installs a post-transform hook which runs after the captured original.
@@ -561,17 +549,18 @@ impl HookFunction {
     pub unsafe fn new_post<R: Copy + 'static, T: 'static, Args: 'static>(
         instance: *mut T,
         index: usize,
+        code_section: AddressRange,
         f: impl ThunkablePostHook<R, T, Args>,
     ) -> HookResult<Self> {
         // SAFETY: this function imposes the same contract as the delegated
         // configurable constructor and forwards every argument unchanged.
-        unsafe { Self::new_post_with_options(instance, index, f, HookOptions::default()) }
+        unsafe { Self::new_post_with_options(instance, index, f, HookOptions::new(code_section)) }
     }
 
     /// Installs a pre-hook with discovery and naming options.
     ///
     /// The first successful install fixes the instance's discovered table size;
-    /// `max_vtable_slots` is ignored for later slots on that instance.
+    /// `code_section` is ignored for later slots on that instance.
     ///
     /// # Safety
     ///
@@ -610,7 +599,7 @@ impl HookFunction {
     /// Installs a post-transform hook with discovery and naming options.
     ///
     /// The first successful install fixes the instance's discovered table size;
-    /// `max_vtable_slots` is ignored for later slots on that instance. The
+    /// `code_section` is ignored for later slots on that instance. The
     /// original return is passed to the handler by value and the handler's return
     /// replaces it only when the handler completes successfully.
     ///
@@ -973,20 +962,16 @@ mod tests {
         }))
     }
 
-    fn leak_target_with_nonexecutable_second_slot() -> *mut HookTarget {
-        let prefix = current_abi().unwrap().prefix_words();
-        let mut layout = vec![ptr::null(); prefix];
-        layout.extend([
-            original_zero as *const (),
-            ptr::without_provenance(1),
-            ptr::null(),
-        ]);
-        let layout = Box::leak(layout.into_boxed_slice());
-        let vptr = unsafe { layout.as_ptr().add(prefix) };
-        Box::into_raw(Box::new(HookTarget {
-            vptr,
-            calls: AtomicU32::new(0),
-        }))
+    /// Smallest range covering every function a fixture table can hold.
+    fn code_section() -> AddressRange {
+        let functions = [
+            original_zero as *const () as usize,
+            original_one as *const () as usize,
+            replacement_one as *const () as usize,
+        ];
+        let start = *functions.iter().min().unwrap();
+        let end = *functions.iter().max().unwrap() + 1;
+        AddressRange::from_bounds(Address::new(start), Address::new(end)).unwrap()
     }
 
     unsafe fn call_slot(target: *mut HookTarget, slot: usize, value: u32) -> u32 {
@@ -1007,14 +992,26 @@ mod tests {
     #[test]
     fn multiple_slots_publish_immutable_generations() {
         let target = leak_target();
-        let first =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 0, |_: &HookTarget, _: u32| {}) }
-                .unwrap();
+        let first = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                0,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap();
         let first_vptr = unsafe { (*target).vptr };
         let original_slot_one = unsafe { *first_vptr.add(1) };
-        let second =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 1, |_: &HookTarget, _: u32| {}) }
-                .unwrap();
+        let second = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                1,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap();
         let second_vptr = unsafe { (*target).vptr };
 
         assert_ne!(first_vptr, second_vptr);
@@ -1039,6 +1036,7 @@ mod tests {
             HookFunction::new_post::<u32, _, _>(
                 target,
                 0,
+                code_section(),
                 |this: &HookTarget, value: u32, original_result: u32| {
                     assert_eq!(this.calls.load(Ordering::Relaxed), 1);
                     assert_eq!(value, 3);
@@ -1059,9 +1057,15 @@ mod tests {
     fn later_installs_use_the_owned_discovery_snapshot() {
         let target = leak_target();
         let original_table = unsafe { (*target).vptr };
-        let _first =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 0, |_: &HookTarget, _: u32| {}) }
-                .unwrap();
+        let _first = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                0,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap();
 
         // The original table is foreign writable storage in this fixture. A
         // later install must not use this changed word as its captured original.
@@ -1071,9 +1075,15 @@ mod tests {
                 .add(1)
                 .write(replacement_one as *const ())
         };
-        let _second =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 1, |_: &HookTarget, _: u32| {}) }
-                .unwrap();
+        let _second = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                1,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap();
 
         assert_eq!(unsafe { call_slot(target, 1, 2) }, 22);
     }
@@ -1081,40 +1091,27 @@ mod tests {
     #[test]
     fn duplicate_slot_is_rejected() {
         let target = leak_target();
-        let _hook =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 0, |_: &HookTarget, _: u32| {}) }
-                .unwrap();
-        let error =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 0, |_: &HookTarget, _: u32| {}) }
-                .unwrap_err();
+        let _hook = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                0,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap();
+        let error = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                0,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap_err();
         assert!(
             matches!(error, HookError::DuplicateHook { slot: 0, existing, .. } if existing == _hook.id())
         );
-    }
-
-    #[test]
-    fn validates_every_original_entry_is_executable() {
-        let target = leak_target_with_nonexecutable_second_slot();
-        let error =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 0, |_: &HookTarget, _: u32| {}) }
-                .unwrap_err();
-        assert!(matches!(
-            &error,
-            HookError::VTable(VTableError::InvalidExecutable {
-                slot: 1,
-                address,
-                ..
-            }) if *address == Address::new(1)
-        ));
-        assert!(error.to_string().starts_with(
-            "vtable discovery failed: vtable entry 1 at 0x1 failed executable validation"
-        ));
-        let source = std::error::Error::source(&error).unwrap();
-        let discovery = source.downcast_ref::<VTableError>().unwrap();
-        assert!(std::error::Error::source(discovery)
-            .unwrap()
-            .downcast_ref::<FunctionError>()
-            .is_some());
     }
 
     #[cfg(feature = "fault-contained")]
@@ -1128,7 +1125,7 @@ mod tests {
                 |_: &HookTarget, _: u32| {},
                 HookOptions {
                     discovery: HookDiscovery::FaultContained,
-                    ..HookOptions::default()
+                    ..HookOptions::new(code_section())
                 },
             )
         }
@@ -1151,6 +1148,7 @@ mod tests {
                     HookFunction::new_pre::<u32, _, _>(
                         target as *mut HookTarget,
                         0,
+                        code_section(),
                         |_: &HookTarget, _: u32| {},
                     )
                 }
@@ -1175,9 +1173,15 @@ mod tests {
     fn failed_first_install_leaves_no_managed_instance() {
         let target = leak_target();
         let original = unsafe { (*target).vptr };
-        let error =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 2, |_: &HookTarget, _: u32| {}) }
-                .unwrap_err();
+        let error = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                2,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap_err();
 
         assert!(matches!(
             error,
@@ -1198,9 +1202,14 @@ mod tests {
         std::thread::spawn(move || {
             let target = target_address as *mut HookTarget;
             let hook = unsafe {
-                HookFunction::new_pre::<u32, _, _>(target, 0, |this: &HookTarget, _: u32| {
-                    this.calls.fetch_add(100, Ordering::Relaxed);
-                })
+                HookFunction::new_pre::<u32, _, _>(
+                    target,
+                    0,
+                    code_section(),
+                    |this: &HookTarget, _: u32| {
+                        this.calls.fetch_add(100, Ordering::Relaxed);
+                    },
+                )
             }
             .unwrap();
             drop(hook);
@@ -1215,9 +1224,15 @@ mod tests {
     #[test]
     fn dispatch_does_not_lock_registry() {
         let target = leak_target();
-        let _hook =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 0, |_: &HookTarget, _: u32| {}) }
-                .unwrap();
+        let _hook = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                0,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap();
         let _registry_guard = registry().lock();
         assert_eq!(unsafe { call_slot(target, 0, 4) }, 14);
     }
@@ -1226,9 +1241,14 @@ mod tests {
     fn enable_disable_bypasses_handler() {
         let target = leak_target();
         let hook = unsafe {
-            HookFunction::new_pre::<u32, _, _>(target, 0, |this: &HookTarget, _: u32| {
-                this.calls.fetch_add(100, Ordering::Relaxed);
-            })
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                0,
+                code_section(),
+                |this: &HookTarget, _: u32| {
+                    this.calls.fetch_add(100, Ordering::Relaxed);
+                },
+            )
         }
         .unwrap();
         for cycle in 0..3 {
@@ -1244,15 +1264,27 @@ mod tests {
     fn publication_conflict_leaves_foreign_vptr_unchanged() {
         let target = leak_target();
         let original = unsafe { (*target).vptr };
-        let first =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 0, |_: &HookTarget, _: u32| {}) }
-                .unwrap();
+        let first = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                0,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap();
         let first_generation = unsafe { (*target).vptr };
         unsafe { (*target).vptr = original };
 
-        let error =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 1, |_: &HookTarget, _: u32| {}) }
-                .unwrap_err();
+        let error = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                1,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap_err();
 
         assert!(matches!(error, HookError::VptrConflict { .. }));
         assert_eq!(unsafe { (*target).vptr }, original);
@@ -1268,9 +1300,15 @@ mod tests {
     fn restoration_requires_exact_latest_vptr() {
         let target = leak_target();
         let original = unsafe { (*target).vptr };
-        let hook =
-            unsafe { HookFunction::new_pre::<u32, _, _>(target, 0, |_: &HookTarget, _: u32| {}) }
-                .unwrap();
+        let hook = unsafe {
+            HookFunction::new_pre::<u32, _, _>(
+                target,
+                0,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
+        }
+        .unwrap();
         unsafe { restore_instance(target) }.unwrap();
         assert_eq!(unsafe { (*target).vptr }, original);
         assert!(!hook.diagnostics().enabled);
@@ -1279,7 +1317,12 @@ mod tests {
 
         let conflicted = leak_target();
         let conflict_hook = unsafe {
-            HookFunction::new_pre::<u32, _, _>(conflicted, 0, |_: &HookTarget, _: u32| {})
+            HookFunction::new_pre::<u32, _, _>(
+                conflicted,
+                0,
+                code_section(),
+                |_: &HookTarget, _: u32| {},
+            )
         }
         .unwrap();
         let foreign = original;
@@ -1304,7 +1347,7 @@ mod tests {
                 |_: &HookTarget, _: u32| {},
                 HookOptions {
                     name: Some(name.clone()),
-                    ..HookOptions::default()
+                    ..HookOptions::new(code_section())
                 },
             )
         }
