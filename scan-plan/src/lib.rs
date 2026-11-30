@@ -70,6 +70,17 @@ pub struct TargetContext {
     pub byte_order: ByteOrder,
 }
 
+impl TargetContext {
+    /// Whether a real target matches. AArch64 has big-endian and ILP32
+    /// variants and x86-64 has x32, but no x86-64 target is big-endian.
+    const fn is_supported(self) -> bool {
+        !matches!(
+            (self.architecture, self.byte_order),
+            (TargetArchitecture::X86_64, ByteOrder::Big)
+        )
+    }
+}
+
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -432,12 +443,8 @@ pub enum EvaluationErrorCause<E: StdError + 'static> {
         displacement_offset: u64,
         instruction_length: u64,
     },
-    #[error("unsupported target context: {architecture:?}/{pointer_width:?}/{byte_order:?}")]
-    UnsupportedTargetContext {
-        architecture: TargetArchitecture,
-        pointer_width: PointerWidth,
-        byte_order: ByteOrder,
-    },
+    #[error("unsupported target context: {0:?}")]
+    UnsupportedTargetContext(TargetContext),
     #[error("null pointer read")]
     NullPointer,
     #[error("pointer width {width:?} does not match target width {target:?}")]
@@ -817,6 +824,11 @@ fn evaluate<M: PlanMemory + ?Sized>(
     limits: Limits,
 ) -> Result<Value, EvaluationError<M::Error>> {
     let rejected = |cause| EvaluationError { step: None, cause };
+    if !context.is_supported() {
+        return Err(rejected(EvaluationErrorCause::UnsupportedTargetContext(
+            context,
+        )));
+    }
     if plan.steps.len() > limits.max_steps {
         return Err(rejected(EvaluationErrorCause::StepLimitExceeded {
             actual: plan.steps.len(),
@@ -1237,7 +1249,7 @@ mod tests {
                         BASE + 2,
                         TargetContext {
                             byte_order,
-                            ..context(TargetArchitecture::X86_64)
+                            ..context(TargetArchitecture::Aarch64)
                         },
                         Limits::default()
                     )

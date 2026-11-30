@@ -216,6 +216,13 @@
       "expected": { "outcome": "value", "kind": "address", "value": 4104 }
     },
     {
+      "name": "big-endian x86-64 context is rejected",
+      "context": { "architecture": "x86_64", "pointer_width": "u64", "byte_order": "big" },
+      "raw_match": 4096,
+      "plan": { "schema_version": 2, "result": "address", "steps": [] },
+      "expected": { "outcome": "error", "step": null, "cause": "unsupported_target_context" }
+    },
+    {
       "name": "architecture mismatch is rejected at action",
       "context": { "architecture": "x86_64", "pointer_width": "u64", "byte_order": "little" },
       "raw_match": 4096,
