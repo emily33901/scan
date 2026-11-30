@@ -1,7 +1,7 @@
 //! Portable, bounded evaluation of typed binary address-resolution plans.
 
 mod aarch64;
-pub mod x86_64;
+mod x86_64;
 
 use std::error::Error as StdError;
 use std::fmt;
@@ -759,7 +759,7 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
     }
 }
 
-pub fn evaluate<M: PlanMemory + ?Sized>(
+fn evaluate<M: PlanMemory + ?Sized>(
     plan: &Plan,
     memory: &M,
     start: u64,

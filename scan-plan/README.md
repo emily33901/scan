@@ -31,5 +31,5 @@ steps = [
 ```
 
 Scan's `MethodStep` compatibility API exposes both new actions. Portable `Plan`
-evaluation and direct, scoped, and fault-contained memory adapters share the same
-evaluator, typed results, limits, and error reporting.
+evaluation and scan's scoped memory adapter share the same evaluator, typed
+results, limits, and error reporting.

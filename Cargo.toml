@@ -10,7 +10,6 @@ rust-version = "1.84"
 
 [features]
 default = []
-serde = ["scan-plan/serde"]
 test-support = []
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
