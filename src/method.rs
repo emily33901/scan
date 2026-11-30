@@ -63,8 +63,6 @@ fn check_permission(
         .map_err(PlanEvaluationErrorCause::Memory)
 }
 
-pub mod x86_64;
-
 /// Adapts checked, direct access to [`PlanMemory`].
 ///
 /// # Safety
