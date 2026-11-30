@@ -449,7 +449,10 @@ pub enum EvaluationErrorCause<E: StdError + 'static> {
     },
     #[error("address calculation overflowed")]
     AddressOverflow,
-    #[error("disp32 at offset {displacement_offset} is outside x86 instruction length {instruction_length} (1..=15)")]
+    #[error(
+        "disp32 at offset {displacement_offset} is outside x86 instruction length {instruction_length} (1..={max})",
+        max = x86_64::MAX_INSTRUCTION_LENGTH
+    )]
     InvalidPcRelativeField {
         displacement_offset: u64,
         instruction_length: u64,
@@ -485,14 +488,12 @@ pub enum EvaluationErrorCause<E: StdError + 'static> {
 #[derive(Debug, Error, Clone, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum InstructionError {
-    #[error("instruction is truncated: expected {expected} bytes, got {actual}")]
-    Truncated { expected: usize, actual: usize },
     #[error("unsupported instruction opcode {opcode:#010x}")]
     UnsupportedOpcode { opcode: u32 },
     #[error("ADRP destination x{adrp_destination} does not match pair base x{pair_base}")]
     RegisterMismatch { adrp_destination: u8, pair_base: u8 },
-    #[error("register x{register} is invalid as {role}")]
-    InvalidRegister { register: u8, role: &'static str },
+    #[error("ADRP destination is the zero register")]
+    AdrpToZeroRegister,
     #[error("instruction address calculation overflowed")]
     AddressOverflow,
 }
@@ -634,28 +635,35 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
         let len = width.bytes();
         self.read(address, ReadPurpose::Signed, &mut bytes[..len])?;
         let raw = decode_unsigned(&bytes[..len], self.context.byte_order);
-        let shift = (8 - len) * 8;
-        Ok(((raw << shift) as i64) >> shift)
+        Ok(sign_extend(raw, 8 * len as u32))
     }
 
-    fn read_x86_branch(
+    fn follow_x86_branch(&mut self, address: u64) -> Result<u64, EvaluationErrorCause<M::Error>> {
+        let mut next = address;
+        let branch = x86_64::decode_direct_branch(|| -> Result<u8, EvaluationErrorCause<_>> {
+            let mut byte = [0];
+            self.read_instruction(next, &mut byte)?;
+            next = checked_add(next, 1)?;
+            Ok(byte[0])
+        })?;
+        self.resolve_x86_relative(address, branch)
+    }
+
+    /// Resolves a little-endian displacement relative to its instruction's end.
+    fn resolve_x86_relative(
         &mut self,
         address: u64,
-    ) -> Result<([u8; 6], usize), EvaluationErrorCause<M::Error>> {
-        let mut bytes = [0; 6];
-        self.read_instruction(address, &mut bytes[..1])?;
-        let known = if bytes[0] == 0x0f {
-            self.read_instruction(checked_add(address, 1)?, &mut bytes[1..2])?;
-            2
-        } else {
-            1
-        };
-        let length = x86_64::direct_branch_length(&bytes[..known])?;
+        field: x86_64::RelativeField,
+    ) -> Result<u64, EvaluationErrorCause<M::Error>> {
+        // Validate the full instruction origin before accessing target memory.
+        let origin = checked_add(address, field.instruction_length)?;
+        let mut bytes = [0; 8];
         self.read_instruction(
-            checked_add(address, known as u64)?,
-            &mut bytes[known..length],
+            checked_add(address, field.offset)?,
+            &mut bytes[..field.width],
         )?;
-        Ok((bytes, length))
+        let displacement = sign_extend(u64::from_le_bytes(bytes), 8 * field.width as u32);
+        checked_add_signed(origin, displacement)
     }
 
     fn assertion_holds(
@@ -854,31 +862,18 @@ fn evaluate_step<M: PlanMemory + ?Sized>(
             displacement_offset,
             instruction_length,
         } => {
-            if !(1..=15).contains(&instruction_length)
-                || displacement_offset
-                    .checked_add(4)
-                    .is_none_or(|end| end > instruction_length)
-            {
-                return Err(EvaluationErrorCause::InvalidPcRelativeField {
+            let field = x86_64::pc_relative_field(displacement_offset, instruction_length).ok_or(
+                EvaluationErrorCause::InvalidPcRelativeField {
                     displacement_offset,
                     instruction_length,
-                });
-            }
-            // Validate the full instruction origin before accessing target memory.
-            let origin = checked_add(address, instruction_length)?;
-            let mut bytes = [0; 4];
-            evaluation.read_instruction(checked_add(address, displacement_offset)?, &mut bytes)?;
-            Ok(Value::Address(checked_add_signed(
-                origin,
-                i64::from(i32::from_le_bytes(bytes)),
-            )?))
+                },
+            )?;
+            Ok(Value::Address(
+                evaluation.resolve_x86_relative(address, field)?,
+            ))
         }
         Step::X86FollowDirectBranch {} => {
-            let (bytes, length) = evaluation.read_x86_branch(address)?;
-            Ok(Value::Address(x86_64::direct_branch_target(
-                address,
-                &bytes[..length],
-            )?))
+            Ok(Value::Address(evaluation.follow_x86_branch(address)?))
         }
         Step::Arm64ReadImmediate {} => Ok(Value::Signed(aarch64::instruction_immediate(
             evaluation.read_u32_instruction(address)?,
@@ -925,6 +920,12 @@ fn checked_add_signed<E: StdError + 'static>(
         address.checked_sub(offset.unsigned_abs())
     }
     .ok_or(EvaluationErrorCause::AddressOverflow)
+}
+
+/// Sign extends the low `bits` bits of `value`.
+pub(crate) fn sign_extend(value: u64, bits: u32) -> i64 {
+    let shift = u64::BITS - bits;
+    ((value << shift) as i64) >> shift
 }
 
 fn decode_unsigned(bytes: &[u8], order: ByteOrder) -> u64 {

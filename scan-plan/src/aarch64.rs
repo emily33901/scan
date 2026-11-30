@@ -1,6 +1,6 @@
 //! Pure AArch64 instruction decoding.
 
-use crate::InstructionError;
+use crate::{sign_extend, InstructionError};
 
 const ADRP_MASK: u32 = 0x9f00_0000;
 const ADRP_OPCODE: u32 = 0x9000_0000;
@@ -11,9 +11,12 @@ const LDR_X_UNSIGNED_OPCODE: u32 = 0xf940_0000;
 const BRANCH_MASK: u32 = 0x7c00_0000;
 const BRANCH_OPCODE: u32 = 0x1400_0000;
 
+/// Register number 31 as a destination: ADRP into it discards the page.
+const ZERO_REGISTER: u8 = 31;
+
 pub(crate) fn instruction_immediate(instruction: u32) -> Result<i64, InstructionError> {
     if instruction & LDR_X_UNSIGNED_MASK == LDR_X_UNSIGNED_OPCODE {
-        return Ok(i64::from((instruction >> 10) & 0x0fff) * 8);
+        return Ok(i64::from(ldr_offset(instruction)));
     }
     if instruction & BRANCH_MASK == BRANCH_OPCODE {
         return Ok(sign_extend(u64::from(instruction & 0x03ff_ffff), 26) * 4);
@@ -51,23 +54,18 @@ pub(crate) fn page_pair_target(
     if adrp & ADRP_MASK != ADRP_OPCODE {
         return Err(InstructionError::UnsupportedOpcode { opcode: adrp });
     }
-    let adrp_destination = (adrp & 0x1f) as u8;
-    if adrp_destination == 31 {
-        return Err(InstructionError::InvalidRegister {
-            register: adrp_destination,
-            role: "ADRP destination",
-        });
+    let adrp_destination = destination_register(adrp);
+    if adrp_destination == ZERO_REGISTER {
+        return Err(InstructionError::AdrpToZeroRegister);
     }
-    let (pair_base, offset) = if pair & ADD_X_IMMEDIATE_MASK == ADD_X_IMMEDIATE_OPCODE {
-        (((pair >> 5) & 0x1f) as u8, u64::from(add_immediate(pair)))
+    let offset = if pair & ADD_X_IMMEDIATE_MASK == ADD_X_IMMEDIATE_OPCODE {
+        add_immediate(pair)
     } else if pair & LDR_X_UNSIGNED_MASK == LDR_X_UNSIGNED_OPCODE {
-        (
-            ((pair >> 5) & 0x1f) as u8,
-            u64::from((pair >> 10) & 0x0fff) * 8,
-        )
+        ldr_offset(pair)
     } else {
         return Err(InstructionError::UnsupportedOpcode { opcode: pair });
     };
+    let pair_base = base_register(pair);
     if adrp_destination != pair_base {
         return Err(InstructionError::RegisterMismatch {
             adrp_destination,
@@ -77,8 +75,23 @@ pub(crate) fn page_pair_target(
 
     (instruction_address & !0xfff)
         .checked_add_signed(adrp_page_displacement(adrp))
-        .and_then(|page| page.checked_add(offset))
+        .and_then(|page| page.checked_add(u64::from(offset)))
         .ok_or(InstructionError::AddressOverflow)
+}
+
+/// The `Rd`/`Rt` field.
+fn destination_register(instruction: u32) -> u8 {
+    (instruction & 0x1f) as u8
+}
+
+/// The `Rn` field.
+fn base_register(instruction: u32) -> u8 {
+    ((instruction >> 5) & 0x1f) as u8
+}
+
+/// The unsigned 12-bit immediate of ADD (immediate) and LDR (unsigned offset).
+fn imm12(instruction: u32) -> u32 {
+    (instruction >> 10) & 0x0fff
 }
 
 fn adrp_page_displacement(instruction: u32) -> i64 {
@@ -88,7 +101,7 @@ fn adrp_page_displacement(instruction: u32) -> i64 {
 }
 
 fn add_immediate(instruction: u32) -> u32 {
-    let immediate = (instruction >> 10) & 0x0fff;
+    let immediate = imm12(instruction);
     if instruction & (1 << 22) != 0 {
         immediate << 12
     } else {
@@ -96,9 +109,9 @@ fn add_immediate(instruction: u32) -> u32 {
     }
 }
 
-fn sign_extend(value: u64, width: u32) -> i64 {
-    let shift = 64 - width;
-    ((value << shift) as i64) >> shift
+/// The byte offset of a 64-bit LDR (unsigned offset), whose immediate is scaled by 8.
+fn ldr_offset(instruction: u32) -> u32 {
+    imm12(instruction) * 8
 }
 
 #[cfg(test)]
@@ -166,7 +179,7 @@ mod tests {
         ));
         assert!(matches!(
             page_pair_target(0x1000, adrp(31, 0), ldr(0, 31, 1)),
-            Err(InstructionError::InvalidRegister { .. })
+            Err(InstructionError::AdrpToZeroRegister)
         ));
         assert!(matches!(
             page_pair_target(0x1000, adrp(0, 0), 0x9181_0000),

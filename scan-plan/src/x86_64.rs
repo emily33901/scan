@@ -2,133 +2,120 @@
 
 use crate::InstructionError;
 
-/// Resolves a supported direct branch from its instruction bytes.
-pub fn direct_branch_target(
-    instruction_address: u64,
-    bytes: &[u8],
-) -> Result<u64, InstructionError> {
-    let opcode = *bytes.first().ok_or(InstructionError::Truncated {
-        expected: 1,
-        actual: 0,
-    })?;
-    match opcode {
-        0xe8 | 0xe9 => relative_target(instruction_address, 5, i64::from(read_i32(bytes, 1)?)),
-        0xeb | 0x70..=0x7f | 0xe0..=0xe3 => {
-            relative_target(instruction_address, 2, i64::from(read_i8(bytes, 1)?))
+/// The architectural maximum length of one x86-64 instruction.
+pub(crate) const MAX_INSTRUCTION_LENGTH: u64 = 15;
+
+/// Width of a RIP-relative displacement field.
+const DISP32_WIDTH: usize = 4;
+
+/// Introduces a two-byte opcode.
+const TWO_BYTE_ESCAPE: u8 = 0x0f;
+
+/// A signed displacement inside an instruction, relative to the instruction's end.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct RelativeField {
+    pub(crate) offset: u64,
+    pub(crate) width: usize,
+    pub(crate) instruction_length: u64,
+}
+
+/// Validates caller-supplied disp32 metadata: the field must lie wholly within
+/// an instruction of architecturally possible length.
+pub(crate) fn pc_relative_field(
+    displacement_offset: u64,
+    instruction_length: u64,
+) -> Option<RelativeField> {
+    let fits = (1..=MAX_INSTRUCTION_LENGTH).contains(&instruction_length)
+        && displacement_offset
+            .checked_add(DISP32_WIDTH as u64)
+            .is_some_and(|end| end <= instruction_length);
+    fits.then_some(RelativeField {
+        offset: displacement_offset,
+        width: DISP32_WIDTH,
+        instruction_length,
+    })
+}
+
+/// Decodes a supported direct branch, pulling opcode bytes from `next_byte` as
+/// needed. Returns where its displacement lies; the displacement itself is not read.
+pub(crate) fn decode_direct_branch<E: From<InstructionError>>(
+    mut next_byte: impl FnMut() -> Result<u8, E>,
+) -> Result<RelativeField, E> {
+    let (opcode, opcode_len) = match next_byte()? {
+        TWO_BYTE_ESCAPE => (u16::from_be_bytes([TWO_BYTE_ESCAPE, next_byte()?]), 2),
+        first => (u16::from(first), 1),
+    };
+    let width = match opcode {
+        // call, jmp, and jcc with rel32
+        0xe8 | 0xe9 | 0x0f80..=0x0f8f => 4,
+        // jmp, jcc, loop*, and jrcxz with rel8
+        0xeb | 0x70..=0x7f | 0xe0..=0xe3 => 1,
+        _ => {
+            return Err(InstructionError::UnsupportedOpcode {
+                opcode: u32::from(opcode),
+            }
+            .into())
         }
-        0x0f if matches!(bytes.get(1), Some(0x80..=0x8f)) => {
-            relative_target(instruction_address, 6, i64::from(read_i32(bytes, 2)?))
-        }
-        _ => Err(InstructionError::UnsupportedOpcode {
-            opcode: u32::from(opcode),
-        }),
-    }
-}
-
-pub(crate) fn direct_branch_length(bytes: &[u8]) -> Result<usize, InstructionError> {
-    let opcode = *bytes.first().ok_or(InstructionError::Truncated {
-        expected: 1,
-        actual: 0,
-    })?;
-    match opcode {
-        0xe8 | 0xe9 => Ok(5),
-        0xeb | 0x70..=0x7f | 0xe0..=0xe3 => Ok(2),
-        0x0f => match bytes.get(1) {
-            Some(0x80..=0x8f) => Ok(6),
-            Some(opcode) => Err(InstructionError::UnsupportedOpcode {
-                opcode: (u32::from(0x0f_u8) << 8) | u32::from(*opcode),
-            }),
-            None => Err(InstructionError::Truncated {
-                expected: 2,
-                actual: 1,
-            }),
-        },
-        _ => Err(InstructionError::UnsupportedOpcode {
-            opcode: u32::from(opcode),
-        }),
-    }
-}
-
-pub(crate) fn relative_target(
-    address: u64,
-    instruction_size: u64,
-    displacement: i64,
-) -> Result<u64, InstructionError> {
-    address
-        .checked_add(instruction_size)
-        .and_then(|next| next.checked_add_signed(displacement))
-        .ok_or(InstructionError::AddressOverflow)
-}
-
-fn read_i8(bytes: &[u8], offset: usize) -> Result<i8, InstructionError> {
-    bytes
-        .get(offset)
-        .copied()
-        .map(|byte| byte as i8)
-        .ok_or(InstructionError::Truncated {
-            expected: offset + 1,
-            actual: bytes.len(),
-        })
-}
-
-fn read_i32(bytes: &[u8], offset: usize) -> Result<i32, InstructionError> {
-    let end = offset
-        .checked_add(4)
-        .ok_or(InstructionError::AddressOverflow)?;
-    let raw = bytes.get(offset..end).ok_or(InstructionError::Truncated {
-        expected: end,
-        actual: bytes.len(),
-    })?;
-    let mut copied = [0_u8; 4];
-    copied.copy_from_slice(raw);
-    Ok(i32::from_le_bytes(copied))
+    };
+    Ok(RelativeField {
+        offset: opcode_len,
+        width,
+        instruction_length: opcode_len + width as u64,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn decode(bytes: &[u8]) -> Result<RelativeField, InstructionError> {
+        let mut bytes = bytes.iter().copied();
+        decode_direct_branch(|| Ok(bytes.next().expect("decoder reads only opcode bytes")))
+    }
+
+    fn field(offset: u64, width: usize) -> RelativeField {
+        RelativeField {
+            offset,
+            width,
+            instruction_length: offset + width as u64,
+        }
+    }
+
     #[test]
-    fn follows_signed_direct_branches() {
+    fn locates_direct_branch_displacements() {
+        assert_eq!(decode(&[0xe8]), Ok(field(1, 4)));
+        assert_eq!(decode(&[0xe9]), Ok(field(1, 4)));
+        assert_eq!(decode(&[0xeb]), Ok(field(1, 1)));
+        assert_eq!(decode(&[0x74]), Ok(field(1, 1)));
+        assert_eq!(decode(&[0xe3]), Ok(field(1, 1)));
+        assert_eq!(decode(&[0x0f, 0x85]), Ok(field(2, 4)));
+    }
+
+    #[test]
+    fn reports_the_whole_unsupported_opcode() {
         assert_eq!(
-            direct_branch_target(0x1000, &[0xe8, 0x20, 0, 0, 0]).unwrap(),
-            0x1025
+            decode(&[0x90]),
+            Err(InstructionError::UnsupportedOpcode { opcode: 0x90 })
         );
-        assert_eq!(direct_branch_target(0x1000, &[0xeb, 0xf0]).unwrap(), 0x0ff2);
         assert_eq!(
-            direct_branch_target(0x1000, &[0x0f, 0x85, 0xf6, 0xff, 0xff, 0xff]).unwrap(),
-            0x0ffc
+            decode(&[0x0f, 0x05]),
+            Err(InstructionError::UnsupportedOpcode { opcode: 0x0f05 })
         );
     }
 
     #[test]
-    fn reports_direct_branch_lengths() {
-        assert_eq!(direct_branch_length(&[0xe8]).unwrap(), 5);
-        assert_eq!(direct_branch_length(&[0xeb]).unwrap(), 2);
-        assert_eq!(direct_branch_length(&[0x0f, 0x84]).unwrap(), 6);
-    }
-
-    #[test]
-    fn rejects_unknown_truncated_and_overflowing_instructions() {
-        assert!(matches!(
-            direct_branch_target(0x1000, &[0x90]),
-            Err(InstructionError::UnsupportedOpcode { .. })
-        ));
-        assert!(matches!(
-            direct_branch_target(0x1000, &[0xe8, 0, 0]),
-            Err(InstructionError::Truncated { .. })
-        ));
-        assert!(matches!(
-            direct_branch_length(&[0x0f]),
-            Err(InstructionError::Truncated { .. })
-        ));
+    fn pc_relative_field_must_fit_an_instruction() {
         assert_eq!(
-            relative_target(u64::MAX, 1, 0),
-            Err(InstructionError::AddressOverflow)
+            pc_relative_field(2, 7),
+            Some(RelativeField {
+                offset: 2,
+                width: 4,
+                instruction_length: 7,
+            })
         );
-        assert_eq!(
-            relative_target(0, 0, -1),
-            Err(InstructionError::AddressOverflow)
-        );
+        assert_eq!(pc_relative_field(0, 4), Some(field(0, 4)));
+        for (offset, length) in [(0, 0), (0, 16), (3, 6), (u64::MAX, 7)] {
+            assert_eq!(pc_relative_field(offset, length), None);
+        }
     }
 }
