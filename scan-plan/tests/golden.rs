@@ -64,7 +64,7 @@ enum Expected {
         value: serde_json::Value,
     },
     Error {
-        step: usize,
+        step: Option<usize>,
         cause: String,
     },
     MatchOffsetError,
@@ -168,7 +168,7 @@ fn canonical_golden_cases() {
             ),
             Expected::Error { step, cause } => {
                 let error = actual.unwrap_err();
-                assert_eq!(error.step_index, *step, "{}", case.name);
+                assert_eq!(error.step.map(|(index, _)| index), *step, "{}", case.name);
                 assert_eq!(cause_name(&error.cause), cause, "{}", case.name);
             }
             Expected::MatchOffsetError => unreachable!(),

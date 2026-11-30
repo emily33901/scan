@@ -4,7 +4,6 @@ mod aarch64;
 mod x86_64;
 
 use std::error::Error as StdError;
-use std::fmt;
 use std::ops::Range;
 
 use thiserror::Error;
@@ -223,20 +222,21 @@ pub enum Step {
 }
 
 impl Step {
-    pub const fn operation(&self) -> Operation {
+    /// The step's schema name, as it is keyed on the wire.
+    pub const fn name(&self) -> &'static str {
         match self {
-            Self::Assert(_) => Operation::Assert,
-            Self::Add { .. } => Operation::Add,
-            Self::ReadPointer { .. } => Operation::ReadPointer,
-            Self::ReadUnsigned { .. } => Operation::ReadUnsigned,
-            Self::ReadSigned { .. } => Operation::ReadSigned,
-            Self::UnsignedToAddress {} => Operation::UnsignedToAddress,
-            Self::X86ResolvePcRelative { .. } => Operation::X86ResolvePcRelative,
-            Self::X86FollowDirectBranch {} => Operation::X86FollowDirectBranch,
-            Self::Arm64ReadImmediate {} => Operation::Arm64ReadImmediate,
-            Self::Arm64ResolveImmediateRelative {} => Operation::Arm64ResolveImmediateRelative,
-            Self::Arm64ResolvePageOffset { .. } => Operation::Arm64ResolvePageOffset,
-            Self::Arm64FollowDirectBranch {} => Operation::Arm64FollowDirectBranch,
+            Self::Assert(_) => "assert",
+            Self::Add { .. } => "add",
+            Self::ReadPointer { .. } => "read_pointer",
+            Self::ReadUnsigned { .. } => "read_unsigned",
+            Self::ReadSigned { .. } => "read_signed",
+            Self::UnsignedToAddress {} => "unsigned_to_address",
+            Self::X86ResolvePcRelative { .. } => "x86_resolve_pc_relative",
+            Self::X86FollowDirectBranch {} => "x86_follow_direct_branch",
+            Self::Arm64ReadImmediate {} => "arm64_read_immediate",
+            Self::Arm64ResolveImmediateRelative {} => "arm64_resolve_immediate_relative",
+            Self::Arm64ResolvePageOffset { .. } => "arm64_resolve_page_offset",
+            Self::Arm64FollowDirectBranch {} => "arm64_follow_direct_branch",
         }
     }
 
@@ -387,36 +387,21 @@ impl Default for Limits {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Operation {
-    Assert,
-    Plan,
-    Add,
-    ReadPointer,
-    ReadUnsigned,
-    ReadSigned,
-    UnsignedToAddress,
-    X86ResolvePcRelative,
-    X86FollowDirectBranch,
-    Arm64ReadImmediate,
-    Arm64ResolveImmediateRelative,
-    Arm64ResolvePageOffset,
-    Arm64FollowDirectBranch,
-}
-
-impl fmt::Display for Operation {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{self:?}")
-    }
-}
-
 #[derive(Debug, Error)]
-#[error("plan step {step_index} ({operation}) failed: {cause}")]
+#[error("{}: {cause}", failed_at(.step))]
 pub struct EvaluationError<E: StdError + 'static> {
-    pub step_index: usize,
-    pub operation: Operation,
+    /// The failing step's index and [name](Step::name), or `None` when the
+    /// plan as a whole is rejected (its context, step count, or result kind).
+    pub step: Option<(usize, &'static str)>,
     #[source]
     pub cause: EvaluationErrorCause<E>,
+}
+
+fn failed_at(step: &Option<(usize, &'static str)>) -> String {
+    match step {
+        Some((index, name)) => format!("plan step {index} ({name}) failed"),
+        None => "plan rejected".to_owned(),
+    }
 }
 
 #[derive(Debug, Error)]
@@ -835,38 +820,30 @@ fn evaluate<M: PlanMemory + ?Sized>(
     context: TargetContext,
     limits: Limits,
 ) -> Result<Value, EvaluationError<M::Error>> {
+    let rejected = |cause| EvaluationError { step: None, cause };
     if plan.steps.len() > limits.max_steps {
-        return Err(EvaluationError {
-            step_index: limits.max_steps,
-            operation: Operation::Plan,
-            cause: EvaluationErrorCause::StepLimitExceeded {
-                actual: plan.steps.len(),
-                limit: limits.max_steps,
-            },
-        });
+        return Err(rejected(EvaluationErrorCause::StepLimitExceeded {
+            actual: plan.steps.len(),
+            limit: limits.max_steps,
+        }));
     }
 
     let mut evaluation = Evaluation::new(memory, context, limits);
     let mut value = Value::Address(start);
-    for (step_index, step) in plan.steps.iter().enumerate() {
+    for (index, step) in plan.steps.iter().enumerate() {
         value = evaluation
             .step(value, step)
             .map_err(|cause| EvaluationError {
-                step_index,
-                operation: step.operation(),
+                step: Some((index, step.name())),
                 cause,
             })?;
     }
 
     if value.kind() != plan.result {
-        return Err(EvaluationError {
-            step_index: plan.steps.len(),
-            operation: Operation::Plan,
-            cause: EvaluationErrorCause::KindMismatch {
-                expected: plan.result,
-                actual: value.kind(),
-            },
-        });
+        return Err(rejected(EvaluationErrorCause::KindMismatch {
+            expected: plan.result,
+            actual: value.kind(),
+        }));
     }
     Ok(value)
 }
@@ -1009,8 +986,11 @@ mod tests {
             Value::Address(BASE - 1)
         );
         let error = run(vec![add, check]).unwrap_err();
-        assert_eq!(error.step_index, 1);
-        assert_eq!(error.operation, Operation::Assert);
+        assert_eq!(error.step, Some((1, "assert")));
+        assert_eq!(
+            error.to_string(),
+            "plan step 1 (assert) failed: assertion ModuleRange does not hold for Address(4095)"
+        );
         assert!(matches!(
             error.cause,
             EvaluationErrorCause::AssertionFailed {
@@ -1328,7 +1308,7 @@ mod tests {
                 }],
             )
             .unwrap_err();
-            assert_eq!(error.operation, Operation::X86ResolvePcRelative);
+            assert_eq!(error.step, Some((0, "x86_resolve_pc_relative")));
             assert!(matches!(
                 error.cause,
                 EvaluationErrorCause::InvalidPcRelativeField { .. }
@@ -1797,6 +1777,44 @@ steps = [
             context(TargetArchitecture::X86_64),
             limits,
         )
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn step_names_match_their_wire_keys() {
+        let steps = [
+            Step::Assert(Assertion::Executable),
+            Step::Add { offset: 0 },
+            Step::ReadPointer {
+                offset: 0,
+                width: PointerWidth::U64,
+            },
+            Step::ReadUnsigned {
+                offset: 0,
+                width: IntegerWidth::U8,
+            },
+            Step::ReadSigned {
+                offset: 0,
+                width: SignedIntegerWidth::I8,
+            },
+            Step::UnsignedToAddress {},
+            Step::X86ResolvePcRelative {
+                displacement_offset: 0,
+                instruction_length: 4,
+            },
+            Step::X86FollowDirectBranch {},
+            Step::Arm64ReadImmediate {},
+            Step::Arm64ResolveImmediateRelative {},
+            Step::Arm64ResolvePageOffset {
+                instruction_offset: 0,
+            },
+            Step::Arm64FollowDirectBranch {},
+        ];
+        for step in steps {
+            let encoded = serde_json::to_value(&step).unwrap();
+            let keys: Vec<_> = encoded.as_object().unwrap().keys().collect();
+            assert_eq!(keys, [step.name()]);
+        }
     }
 
     #[cfg(feature = "serde")]

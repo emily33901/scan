@@ -236,7 +236,7 @@
       "raw_match": 4096,
       "memory": [{ "address": 4096, "bytes": [1] }],
       "plan": { "schema_version": 2, "result": "address", "steps": [{"read_unsigned": {"offset": 0, "width": "u8"}}] },
-      "expected": { "outcome": "error", "step": 1, "cause": "kind_mismatch" }
+      "expected": { "outcome": "error", "step": null, "cause": "kind_mismatch" }
     },
     {
       "name": "whole plan step limit",
@@ -244,7 +244,7 @@
       "raw_match": 4096,
       "limits": { "max_steps": 1 },
       "plan": { "schema_version": 2, "result": "address", "steps": [{"add": {"offset": 1}}, {"add": {"offset": 1}}] },
-      "expected": { "outcome": "error", "step": 1, "cause": "step_limit_exceeded" }
+      "expected": { "outcome": "error", "step": null, "cause": "step_limit_exceeded" }
     },
     {
       "name": "whole plan instruction byte limit",
