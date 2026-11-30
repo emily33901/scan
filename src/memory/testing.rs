@@ -1,8 +1,8 @@
 //! Deterministic test support for memory-consuming algorithms.
 
 use super::{
-    Access, Address, AddressRange, DirectMemoryAccess, FaultContainedMemoryAccess, MemoryError,
-    MemoryMap, MemoryRegion, ModuleId, RegionKind, DEFAULT_MAX_REGIONS,
+    Access, Address, AddressRange, DirectMemoryAccess, MemoryError, MemoryMap, MemoryRegion,
+    ModuleId, RegionKind, DEFAULT_MAX_REGIONS,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -403,20 +403,6 @@ impl DirectMemoryAccess for FakeMemory {
         self.write(address, bytes)
     }
 }
-// SAFETY: every operation is a checked copy into owned storage.
-unsafe impl FaultContainedMemoryAccess for FakeMemory {
-    fn try_read_bytes_into(&self, address: Address, output: &mut [u8]) -> Result<(), MemoryError> {
-        super::reject_read_overlap(address, output)?;
-        self.read(address, output)
-    }
-    unsafe fn try_write_bytes_from(
-        &self,
-        address: Address,
-        bytes: &[u8],
-    ) -> Result<(), MemoryError> {
-        self.write(address, bytes)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -462,14 +448,13 @@ mod tests {
         ));
     }
     #[test]
-    fn exact_transfers_cross_adjacent_regions_through_both_traits() {
+    fn exact_transfers_cross_adjacent_regions_through_the_backend() {
         let m = fixture();
         let mut out = [0; 4];
         unsafe { m.read_bytes_into(Address::new(0x1001), &mut out) }.unwrap();
         assert_eq!(out, [2, 3, 4, 5]);
-        unsafe { m.try_write_bytes_from(Address::new(0x1002), &[9, 8, 7]) }.unwrap();
-        m.try_read_bytes_into(Address::new(0x1002), &mut out[..3])
-            .unwrap();
+        m.write(Address::new(0x1002), &[9, 8, 7]).unwrap();
+        m.read(Address::new(0x1002), &mut out[..3]).unwrap();
         assert_eq!(&out[..3], &[9, 8, 7]);
     }
     #[test]
@@ -493,7 +478,7 @@ mod tests {
         .unwrap();
         let mut out = [42; 3];
         assert_eq!(
-            m.try_read_bytes_into(Address::new(10), &mut out),
+            m.read(Address::new(10), &mut out),
             Err(MemoryError::Unmapped {
                 address: Address::new(12)
             })
@@ -508,7 +493,7 @@ mod tests {
         m.partial_on(FakeOperation::Write, 1, 1).unwrap();
         let mut out = [0xaa; 4];
         assert_eq!(
-            m.try_read_bytes_into(Address::new(0x1001), &mut out),
+            m.read(Address::new(0x1001), &mut out),
             Err(MemoryError::PartialRead {
                 expected: 4,
                 actual: 2
@@ -516,7 +501,7 @@ mod tests {
         );
         assert_eq!(out, [2, 3, 0xaa, 0xaa]);
         assert_eq!(
-            unsafe { m.try_write_bytes_from(Address::new(0x1000), &[8, 9, 10]) },
+            m.write(Address::new(0x1000), &[8, 9, 10]),
             Err(MemoryError::PartialWrite {
                 expected: 3,
                 actual: 1
@@ -534,9 +519,9 @@ mod tests {
         )
         .unwrap();
         let mut b = [0];
-        m.try_read_bytes_into(Address::new(0x1000), &mut b).unwrap();
+        m.read(Address::new(0x1000), &mut b).unwrap();
         assert_eq!(
-            m.try_read_bytes_into(Address::new(0x1000), &mut b),
+            m.read(Address::new(0x1000), &mut b),
             Err(MemoryError::InvalidValue { context: "script" })
         );
         assert_eq!(
@@ -579,7 +564,7 @@ mod tests {
         )
         .unwrap();
         let mut b = [0];
-        m.try_read_bytes_into(Address::new(0x1000), &mut b).unwrap();
+        m.read(Address::new(0x1000), &mut b).unwrap();
         assert_eq!(b, [9]);
         assert_eq!(m.snapshot(Address::new(0x1000), 1).unwrap(), [7]);
     }
@@ -587,7 +572,7 @@ mod tests {
     fn permissions_gaps_zero_lengths_and_configuration_are_checked() {
         let m = fixture();
         assert!(
-            matches!(m.try_read_bytes_into(Address::new(0x1005),&mut [0;2]),Err(MemoryError::Unmapped { address }) if address==Address::new(0x1006))
+            matches!(m.read(Address::new(0x1005),&mut [0;2]),Err(MemoryError::Unmapped { address }) if address==Address::new(0x1006))
         );
         let ro = FakeMemory::new();
         ro.map(
@@ -603,7 +588,7 @@ mod tests {
             Err(MemoryError::PermissionDenied { .. })
         ));
         assert!(matches!(
-            m.try_read_bytes_into(Address::new(0x1000), &mut []),
+            m.read(Address::new(0x1000), &mut []),
             Err(MemoryError::ZeroLength)
         ));
         assert!(matches!(
@@ -619,11 +604,9 @@ mod tests {
     fn clones_share_thread_safe_state() {
         let m = fixture();
         let clone = m.clone();
-        std::thread::spawn(move || {
-            unsafe { clone.try_write_bytes_from(Address::new(0x1000), &[42]) }.unwrap()
-        })
-        .join()
-        .unwrap();
+        std::thread::spawn(move || clone.write(Address::new(0x1000), &[42]).unwrap())
+            .join()
+            .unwrap();
         assert_eq!(m.snapshot(Address::new(0x1000), 1).unwrap(), [42]);
     }
 
@@ -642,7 +625,7 @@ mod tests {
         }
         let mut output = vec![1; DEFAULT_MAX_REGIONS + 1];
         assert_eq!(
-            m.try_read_bytes_into(Address::new(0x2000), &mut output),
+            m.read(Address::new(0x2000), &mut output),
             Err(MemoryError::RegionLimitExceeded {
                 limit: DEFAULT_MAX_REGIONS
             })

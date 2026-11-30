@@ -4,9 +4,6 @@ use scan::memory::{
     Access, Address, DirectMemoryAccess, MemoryError, MemoryMap, ProcessMemory, DEFAULT_MAX_REGIONS,
 };
 
-#[cfg(feature = "fault-contained")]
-use scan::memory::{FaultContainedMemoryAccess, FaultContainedProcessMemory};
-
 #[cfg(target_os = "windows")]
 mod platform {
     use std::ffi::c_void;
@@ -314,20 +311,4 @@ fn guarded_page_reports_no_access_without_touching_it() {
         ),
         Err(MemoryError::PermissionDenied { .. })
     ));
-}
-
-#[cfg(feature = "fault-contained")]
-#[test]
-fn fault_contained_read_rejects_invalid_and_inaccessible_addresses() {
-    let pages = ScratchPages::new(1);
-    pages.make_inaccessible(0);
-    let memory = FaultContainedProcessMemory::new();
-    let mut output = [0_u8; 8];
-
-    assert!(memory
-        .try_read_bytes_into(Address::new(1), &mut output)
-        .is_err());
-    assert!(memory
-        .try_read_bytes_into(pages.address(0), &mut output)
-        .is_err());
 }

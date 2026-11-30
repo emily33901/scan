@@ -12,8 +12,8 @@ use std::mem::{align_of, size_of};
 use thiserror::Error;
 
 use crate::memory::{
-    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope,
-    FaultContainedMemoryAccess, MemoryError, MemoryMap, ModuleId,
+    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, MemoryError, MemoryMap,
+    ModuleId,
 };
 use crate::module::{LoadedModule, Section};
 
@@ -164,21 +164,6 @@ pub struct ExecutableAddress {
 }
 
 impl ExecutableAddress {
-    /// Validates an address through the raw direct tier.
-    ///
-    /// # Safety
-    ///
-    /// The caller must uphold the direct backend's mapping-stability contract
-    /// through this validation and any immediate use based on its result.
-    pub unsafe fn from_direct<M: DirectMemoryAccess + ?Sized>(
-        memory: &M,
-        address: Address,
-        policy: ExecutablePolicy,
-    ) -> Result<Self, FunctionError> {
-        validate(memory, address, policy)?;
-        Ok(Self { address, policy })
-    }
-
     /// Validates an address under an established direct-memory scope.
     pub fn from_scope<M: DirectMemoryAccess + ?Sized>(
         scope: &DirectMemoryScope<'_, M>,
@@ -186,16 +171,6 @@ impl ExecutableAddress {
         policy: ExecutablePolicy,
     ) -> Result<Self, FunctionError> {
         validate(scope.memory(), address, policy)?;
-        Ok(Self { address, policy })
-    }
-
-    /// Validates an address through a fault-contained backend.
-    pub fn from_fault_contained<M: FaultContainedMemoryAccess + ?Sized>(
-        memory: &M,
-        address: Address,
-        policy: ExecutablePolicy,
-    ) -> Result<Self, FunctionError> {
-        validate(memory, address, policy)?;
         Ok(Self { address, policy })
     }
 
@@ -207,33 +182,12 @@ impl ExecutableAddress {
         self.policy
     }
 
-    /// Rechecks current permissions and policy through the raw direct tier.
-    ///
-    /// # Safety
-    ///
-    /// The caller must uphold the direct backend's mapping-stability contract
-    /// through this validation and any immediate use based on its result.
-    pub unsafe fn revalidate_direct<M: DirectMemoryAccess + ?Sized>(
-        &self,
-        memory: &M,
-    ) -> Result<(), FunctionError> {
-        validate(memory, self.address, self.policy)
-    }
-
     /// Rechecks current permissions and policy under a direct-memory scope.
     pub fn revalidate_scope<M: DirectMemoryAccess + ?Sized>(
         &self,
         scope: &DirectMemoryScope<'_, M>,
     ) -> Result<(), FunctionError> {
         validate(scope.memory(), self.address, self.policy)
-    }
-
-    /// Rechecks current permissions and policy through a fault-contained tier.
-    pub fn revalidate_fault_contained<M: FaultContainedMemoryAccess + ?Sized>(
-        &self,
-        memory: &M,
-    ) -> Result<(), FunctionError> {
-        validate(memory, self.address, self.policy)
     }
 }
 
@@ -528,26 +482,22 @@ mod tests {
         }
     }
 
-    unsafe impl FaultContainedMemoryAccess for TestMemory {
-        fn try_read_bytes_into(
-            &self,
-            _address: Address,
-            _output: &mut [u8],
-        ) -> Result<(), MemoryError> {
-            Err(MemoryError::UnsupportedPlatform {
-                operation: PlatformOperation::Read,
-            })
-        }
+    fn scoped<R>(
+        memory: &TestMemory,
+        operation: impl FnOnce(&DirectMemoryScope<'_, TestMemory>) -> R,
+    ) -> R {
+        // SAFETY: the test backend performs no copies.
+        unsafe { crate::memory::with_direct_memory_scope(memory, |scope| operation(scope)) }
+    }
 
-        unsafe fn try_write_bytes_from(
-            &self,
-            _address: Address,
-            _bytes: &[u8],
-        ) -> Result<(), MemoryError> {
-            Err(MemoryError::UnsupportedPlatform {
-                operation: PlatformOperation::Write,
-            })
-        }
+    fn validated(
+        memory: &TestMemory,
+        address: Address,
+        policy: ExecutablePolicy,
+    ) -> Result<ExecutableAddress, FunctionError> {
+        scoped(memory, |scope| {
+            ExecutableAddress::from_scope(scope, address, policy)
+        })
     }
 
     fn memory(access: Access, kind: RegionKind, module: Option<ModuleId>) -> TestMemory {
@@ -581,22 +531,14 @@ mod tests {
     #[test]
     fn default_policy_accepts_private_executable_memory() {
         let memory = memory(Access::READ | Access::EXECUTE, RegionKind::Private, None);
-        let result = ExecutableAddress::from_fault_contained(
-            &memory,
-            Address::new(0x1_0100),
-            ExecutablePolicy::default(),
-        );
+        let result = validated(&memory, Address::new(0x1_0100), ExecutablePolicy::default());
         assert!(result.is_ok());
     }
 
     #[test]
     fn validation_rejects_null_and_non_executable_addresses() {
         let memory = memory(Access::READ, RegionKind::Private, None);
-        let null = ExecutableAddress::from_fault_contained(
-            &memory,
-            Address::NULL,
-            ExecutablePolicy::AnyExecutable,
-        );
+        let null = validated(&memory, Address::NULL, ExecutablePolicy::AnyExecutable);
         assert!(matches!(
             null,
             Err(FunctionError::Memory {
@@ -604,7 +546,7 @@ mod tests {
             })
         ));
 
-        let denied = ExecutableAddress::from_fault_contained(
+        let denied = validated(
             &memory,
             Address::new(0x1_0100),
             ExecutablePolicy::AnyExecutable,
@@ -630,12 +572,12 @@ mod tests {
         // Production mapping backends do not need to synthesize module IDs or
         // classify mappings as images for copied module proof to remain useful.
         let memory = memory(Access::EXECUTE, RegionKind::Shared, None);
-        assert!(ExecutableAddress::from_fault_contained(&memory, address, image_policy).is_ok());
-        assert!(ExecutableAddress::from_fault_contained(&memory, address, module_policy).is_ok());
-        assert!(ExecutableAddress::from_fault_contained(&memory, address, section_policy).is_ok());
+        assert!(validated(&memory, address, image_policy).is_ok());
+        assert!(validated(&memory, address, module_policy).is_ok());
+        assert!(validated(&memory, address, section_policy).is_ok());
 
         let wrong_address = Address::new(0x1_0110);
-        let wrong = ExecutableAddress::from_fault_contained(&memory, wrong_address, module_policy);
+        let wrong = validated(&memory, wrong_address, module_policy);
         assert!(matches!(
             wrong,
             Err(FunctionError::PolicyAddressMismatch { .. })
@@ -667,18 +609,13 @@ mod tests {
             ExecutablePolicy::for_executable_section(&parsed, &parsed.sections[0], section_address)
                 .unwrap();
         let production_shaped = memory(Access::EXECUTE, RegionKind::Private, None);
-        assert!(ExecutableAddress::from_fault_contained(
-            &production_shaped,
-            section_address,
-            policy
-        )
-        .is_ok());
+        assert!(validated(&production_shaped, section_address, policy).is_ok());
     }
 
     #[test]
     fn revalidation_observes_lost_execute_permission() {
         let executable = memory(Access::EXECUTE, RegionKind::Private, None);
-        let address = ExecutableAddress::from_fault_contained(
+        let address = validated(
             &executable,
             Address::new(0x1_0100),
             ExecutablePolicy::AnyExecutable,
@@ -686,28 +623,11 @@ mod tests {
         .unwrap();
         let stale = memory(Access::READ, RegionKind::Private, None);
         assert!(matches!(
-            address.revalidate_fault_contained(&stale),
+            scoped(&stale, |scope| address.revalidate_scope(scope)),
             Err(FunctionError::Memory {
                 source: MemoryError::PermissionDenied { .. }
             })
         ));
-    }
-
-    #[test]
-    fn scoped_validation_uses_the_direct_tier() {
-        let memory = memory(Access::EXECUTE, RegionKind::Private, None);
-        // SAFETY: this test performs no copy and the fixed map remains valid for
-        // the complete non-escaping operation.
-        let result = unsafe {
-            crate::memory::with_direct_memory_scope(&memory, |scope| {
-                ExecutableAddress::from_scope(
-                    scope,
-                    Address::new(0x1_0100),
-                    ExecutablePolicy::AnyExecutable,
-                )
-            })
-        };
-        assert!(result.is_ok());
     }
 
     #[test]
@@ -725,7 +645,7 @@ mod tests {
         type Callback = unsafe extern "C" fn(usize) -> usize;
 
         let memory = memory(Access::EXECUTE, RegionKind::Private, None);
-        let executable = ExecutableAddress::from_fault_contained(
+        let executable = validated(
             &memory,
             Address::new(0x1_0100),
             ExecutablePolicy::AnyExecutable,

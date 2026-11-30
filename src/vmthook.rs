@@ -10,17 +10,10 @@ use std::{
     },
 };
 
-#[cfg(all(
-    feature = "fault-contained",
-    any(target_os = "windows", target_os = "macos")
-))]
-use crate::memory::FaultContainedProcessMemory;
-#[cfg(feature = "fault-contained")]
-use crate::vtable::discover_fault_contained;
 use crate::{
     function::{ExecutableAddress, FunctionError},
     memory::{Access, Address, AddressRange, MemoryMap, ProcessMemory, DEFAULT_MAX_REGIONS},
-    vtable::{discover_direct, CxxAbi, DiscoveredVTable, VTableError, VTableSpec},
+    vtable::{discover, CxxAbi, DiscoveredVTable, VTableError, VTableSpec},
 };
 use parking_lot::Mutex;
 use thiserror::Error;
@@ -33,7 +26,6 @@ static NEXT_HOOK_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookOptions {
     pub name: Option<String>,
-    pub discovery: HookDiscovery,
     /// Code section holding the hooked class's virtual functions. The first
     /// vtable word pointing outside it ends the table during its first copy.
     pub code_section: AddressRange,
@@ -43,22 +35,9 @@ impl HookOptions {
     pub fn new(code_section: AddressRange) -> Self {
         Self {
             name: None,
-            discovery: HookDiscovery::Direct,
             code_section,
         }
     }
-}
-
-/// Memory-copy strategy used for the first vtable discovery.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum HookDiscovery {
-    /// Direct checked copies under the installer's unsafe stability contract.
-    #[default]
-    Direct,
-    /// Operating-system-mediated reads that contain invalid source addresses.
-    #[cfg(feature = "fault-contained")]
-    FaultContained,
 }
 
 /// Operation being performed on the object's atomic vptr cell.
@@ -330,23 +309,9 @@ impl InstanceState {
             code_section: options.code_section,
         };
         let object = Address::new(instance as usize);
-        let discovered = match options.discovery {
-            // SAFETY: the caller guarantees that the vptr, ABI prefix, and
-            // examined entries remain valid and stable for direct discovery.
-            HookDiscovery::Direct => unsafe { discover_direct(&memory, object, spec) }?,
-            #[cfg(all(
-                feature = "fault-contained",
-                any(target_os = "windows", target_os = "macos")
-            ))]
-            HookDiscovery::FaultContained => {
-                discover_fault_contained(&FaultContainedProcessMemory::new(), object, spec)?
-            }
-            #[cfg(all(
-                feature = "fault-contained",
-                not(any(target_os = "windows", target_os = "macos"))
-            ))]
-            HookDiscovery::FaultContained => return Err(HookError::UnsupportedTarget),
-        };
+        // SAFETY: the caller guarantees that the vptr, ABI prefix, and examined
+        // entries remain valid and stable while discovery copies them.
+        let discovered = unsafe { memory.with_scope(|scope| discover(scope, object, spec)) }?;
         if discovered.address_point().get() != original_table as usize {
             return Err(HookError::VptrConflict {
                 expected: original_table as usize,
@@ -573,13 +538,10 @@ impl HookFunction {
     /// Concurrent host vptr access must either be quiescent during installation
     /// or use atomic operations compatible with scan's load and compare-exchange.
     ///
-    /// With [`HookDiscovery::Direct`], the vptr, selected ABI prefix, and every
-    /// examined table word must additionally remain allocated, readable,
-    /// initialized, synchronized, and unchanged until discovery has copied them.
-    /// Fault-contained discovery removes the raw table-copy validity requirement,
-    /// but not the atomic vptr-cell, ABI, function-lifetime, or callback aliasing
-    /// requirements. Foreign mutation must not violate the callback's shared
-    /// reference requirements.
+    /// The vptr, selected ABI prefix, and every examined table word must
+    /// additionally remain allocated, readable, initialized, synchronized, and
+    /// unchanged until discovery has copied them. Foreign mutation must not
+    /// violate the callback's shared reference requirements.
     pub unsafe fn new_pre_with_options<R: 'static, T: 'static, Args: 'static>(
         instance: *mut T,
         index: usize,
@@ -671,15 +633,16 @@ impl HookFunction {
                 actual: actual as usize,
             });
         }
+        let original_entry = state.original_entries[index];
         // SAFETY: the installation contract keeps each captured original
         // function loaded and stable while hooks can dispatch through it.
-        unsafe { state.original_entries[index].revalidate_direct(&memory) }.map_err(|source| {
-            HookError::Function {
+        unsafe { memory.with_scope(|scope| original_entry.revalidate_scope(scope)) }.map_err(
+            |source| HookError::Function {
                 slot: index,
-                address: state.original_entries[index].address(),
+                address: original_entry.address(),
                 source,
-            }
-        })?;
+            },
+        )?;
         let original = state.original_function(index);
         if original.is_null() {
             return Err(HookError::NullOriginal { slot: index });
@@ -1112,27 +1075,6 @@ mod tests {
         assert!(
             matches!(error, HookError::DuplicateHook { slot: 0, existing, .. } if existing == _hook.id())
         );
-    }
-
-    #[cfg(feature = "fault-contained")]
-    #[test]
-    fn fault_contained_discovery_can_install_a_hook() {
-        let target = leak_target();
-        let hook = unsafe {
-            HookFunction::new_pre_with_options::<u32, _, _>(
-                target,
-                0,
-                |_: &HookTarget, _: u32| {},
-                HookOptions {
-                    discovery: HookDiscovery::FaultContained,
-                    ..HookOptions::new(code_section())
-                },
-            )
-        }
-        .unwrap();
-
-        assert_eq!(unsafe { call_slot(target, 0, 5) }, 15);
-        assert!(hook.diagnostics().enabled);
     }
 
     #[test]

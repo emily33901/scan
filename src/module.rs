@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::memory::{
-    with_direct_memory_scope, Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope,
-    FaultContainedMemoryAccess, ForeignRef, ForeignReferenceError, MemoryError,
+    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, ForeignRef,
+    ForeignReferenceError, MemoryError,
 };
 
 pub use crate::memory::ModuleId;
@@ -169,76 +169,6 @@ impl LoadedModule {
         })
     }
 
-    /// Scans by direct copying without a scope.
-    ///
-    /// # Safety
-    /// The section must remain live, readable, and synchronized for the copy.
-    pub unsafe fn scan_first_direct<M: DirectMemoryAccess + ?Sized>(
-        &self,
-        memory: &M,
-        section: &Section,
-        pattern: &str,
-        offset: i64,
-        limits: ModuleLimits,
-    ) -> Result<Option<Address>, ModuleError> {
-        self.require_section(section)?;
-        // SAFETY: the caller establishes the direct-access contract.
-        unsafe {
-            with_direct_memory_scope(memory, |scope| {
-                self.scan_first_scoped(scope, section, pattern, offset, limits)
-            })
-        }
-    }
-
-    /// Scans all matches by direct copying without a scope.
-    ///
-    /// # Safety
-    /// The section must remain live, readable, and synchronized for the copy.
-    pub unsafe fn scan_all_direct<M: DirectMemoryAccess + ?Sized>(
-        &self,
-        memory: &M,
-        section: &Section,
-        pattern: &str,
-        offset: i64,
-        limits: ModuleLimits,
-    ) -> Result<Vec<Address>, ModuleError> {
-        self.require_section(section)?;
-        // SAFETY: the caller establishes the direct-access contract.
-        unsafe {
-            with_direct_memory_scope(memory, |scope| {
-                self.scan_all_scoped(scope, section, pattern, offset, limits)
-            })
-        }
-    }
-
-    pub fn scan_first_fault_contained<M: FaultContainedMemoryAccess + ?Sized>(
-        &self,
-        memory: &M,
-        section: &Section,
-        pattern: &str,
-        offset: i64,
-        limits: ModuleLimits,
-    ) -> Result<Option<Address>, ModuleError> {
-        self.require_section(section)?;
-        scan_section(section, pattern, offset, limits, |address, bytes| {
-            memory.try_read_bytes_into(address, bytes)
-        })
-    }
-
-    pub fn scan_all_fault_contained<M: FaultContainedMemoryAccess + ?Sized>(
-        &self,
-        memory: &M,
-        section: &Section,
-        pattern: &str,
-        offset: i64,
-        limits: ModuleLimits,
-    ) -> Result<Vec<Address>, ModuleError> {
-        self.require_section(section)?;
-        scan_section_all(section, pattern, offset, limits, |address, bytes| {
-            memory.try_read_bytes_into(address, bytes)
-        })
-    }
-
     fn require_section(&self, section: &Section) -> Result<(), ModuleError> {
         if self.contains_range(section.range) && self.sections.contains(section) {
             Ok(())
@@ -359,39 +289,6 @@ impl ModuleMap {
     {
         snapshot(source, limits, |address, bytes| {
             scope.read_bytes_into(address, bytes)
-        })
-    }
-
-    /// Observes loaded images with direct copies.
-    ///
-    /// # Safety
-    /// Every enumerated image must remain loaded and readable for this call.
-    pub unsafe fn snapshot_direct<M, S>(
-        memory: &M,
-        source: &S,
-        limits: ModuleLimits,
-    ) -> Result<Self, ModuleError>
-    where
-        M: DirectMemoryAccess + ?Sized,
-        S: ModuleSnapshotSource + ?Sized,
-    {
-        // SAFETY: delegated to this method's caller.
-        unsafe {
-            with_direct_memory_scope(memory, |scope| Self::snapshot_scoped(scope, source, limits))
-        }
-    }
-
-    pub fn snapshot_fault_contained<M, S>(
-        memory: &M,
-        source: &S,
-        limits: ModuleLimits,
-    ) -> Result<Self, ModuleError>
-    where
-        M: FaultContainedMemoryAccess + ?Sized,
-        S: ModuleSnapshotSource + ?Sized,
-    {
-        snapshot(source, limits, |address, bytes| {
-            memory.try_read_bytes_into(address, bytes)
         })
     }
 }

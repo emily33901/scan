@@ -10,7 +10,6 @@ rust-version = "1.84"
 
 [features]
 default = []
-fault-contained = []
 serde = ["scan-plan/serde"]
 test-support = []
 
@@ -38,11 +37,7 @@ mach2 = { git = "https://github.com/JohnTitor/mach2", rev = "3cec3b366f47b05b6f2
 [target.'cfg(target_os = "windows")'.dependencies.windows]
 version = "0.52"
 features = [
-    "Win32_System_LibraryLoader",
     "Win32_Foundation",
-    "Win32_System_SystemServices",
-    "Win32_System_Diagnostics_Debug",
     "Win32_System_SystemInformation",
     "Win32_System_Memory",
-    "Win32_System_Threading",
 ]

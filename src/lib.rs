@@ -2,8 +2,7 @@
 //!
 //! Mapping information is a point-in-time observation. It can reject invalid
 //! ranges, but cannot by itself prove that foreign storage remains live or is a
-//! valid Rust value. See [`memory`] for the direct and fault-contained access
-//! contracts.
+//! valid Rust value. See [`memory`] for the scoped direct-access contract.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 #![cfg_attr(not(test), deny(clippy::undocumented_unsafe_blocks))]
@@ -21,6 +20,6 @@ mod vmthook;
 
 pub use vmthook::thunk::{AsCraneliftAbi, ThunkablePostHook, ThunkablePreHook};
 pub use vmthook::{
-    restore_instance, HookDiagnostics, HookDiscovery, HookError, HookFunction, HookId, HookInfo,
+    restore_instance, HookDiagnostics, HookError, HookFunction, HookId, HookInfo,
     HookMemoryOperation, HookOptions, HookResult, HookStatus,
 };

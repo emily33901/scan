@@ -12,10 +12,7 @@ use std::mem::size_of;
 use thiserror::Error;
 
 use crate::function::{ExecutableAddress, ExecutablePolicy, FunctionError};
-use crate::memory::{
-    Address, AddressRange, DirectMemoryAccess, DirectMemoryAccessExt, DirectMemoryScope,
-    FaultContainedMemoryAccess, FaultContainedMemoryAccessExt, MemoryError,
-};
+use crate::memory::{Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, MemoryError};
 
 const WORD: usize = size_of::<usize>();
 
@@ -146,102 +143,15 @@ pub enum VTableError {
     SlotOutOfRange { slot: usize, len: usize },
 }
 
-trait VTableReader {
-    fn read_word(&self, address: Address) -> Result<usize, MemoryError>;
-    fn executable(&self, address: Address) -> Result<ExecutableAddress, FunctionError>;
-}
-
-struct DirectReader<'a, M: ?Sized>(&'a M);
-
-impl<M: DirectMemoryAccess + ?Sized> VTableReader for DirectReader<'_, M> {
-    fn read_word(&self, address: Address) -> Result<usize, MemoryError> {
-        // SAFETY: constructing this reader is confined to `discover_direct`,
-        // whose caller supplies the direct-copy lifetime and validity contract.
-        unsafe { self.0.read_value(address) }
-    }
-
-    fn executable(&self, address: Address) -> Result<ExecutableAddress, FunctionError> {
-        // SAFETY: the enclosing direct discovery has the same stability
-        // contract as direct executable-address validation.
-        unsafe { ExecutableAddress::from_direct(self.0, address, ExecutablePolicy::AnyExecutable) }
-    }
-}
-
-struct ScopedReader<'a, 'scope, M: ?Sized>(&'a DirectMemoryScope<'scope, M>);
-
-impl<M: DirectMemoryAccess + ?Sized> VTableReader for ScopedReader<'_, '_, M> {
-    fn read_word(&self, address: Address) -> Result<usize, MemoryError> {
-        self.0.read_value(address)
-    }
-
-    fn executable(&self, address: Address) -> Result<ExecutableAddress, FunctionError> {
-        ExecutableAddress::from_scope(self.0, address, ExecutablePolicy::AnyExecutable)
-    }
-}
-
-struct FaultContainedReader<'a, M: ?Sized>(&'a M);
-
-impl<M: FaultContainedMemoryAccess + ?Sized> VTableReader for FaultContainedReader<'_, M> {
-    fn read_word(&self, address: Address) -> Result<usize, MemoryError> {
-        self.0.try_read_value(address)
-    }
-
-    fn executable(&self, address: Address) -> Result<ExecutableAddress, FunctionError> {
-        ExecutableAddress::from_fault_contained(self.0, address, ExecutablePolicy::AnyExecutable)
-    }
-}
-
-/// Discovers a vtable through the direct-copy tier.
-///
-/// # Safety
-///
-/// `object`, its vptr, the ABI prefix, and every examined vtable word must stay
-/// allocated, readable, initialized, and synchronized until discovery returns.
-pub unsafe fn discover_direct<M: DirectMemoryAccess + ?Sized>(
-    memory: &M,
-    object: Address,
-    spec: VTableSpec,
-) -> Result<DiscoveredVTable, VTableError> {
-    discover(&DirectReader(memory), object, spec)
-}
-
-/// Discovers a vtable through an already established direct-memory scope.
-pub fn discover_scoped<M: DirectMemoryAccess + ?Sized>(
+/// Discovers and copies a vtable through an established direct-memory scope.
+pub fn discover<M: DirectMemoryAccess + ?Sized>(
     scope: &DirectMemoryScope<'_, M>,
-    object: Address,
-    spec: VTableSpec,
-) -> Result<DiscoveredVTable, VTableError> {
-    discover(&ScopedReader(scope), object, spec)
-}
-
-/// Discovers a vtable through a fault-contained copying backend.
-pub fn discover_fault_contained<M: FaultContainedMemoryAccess + ?Sized>(
-    memory: &M,
-    object: Address,
-    spec: VTableSpec,
-) -> Result<DiscoveredVTable, VTableError> {
-    discover(&FaultContainedReader(memory), object, spec)
-}
-
-impl<M: DirectMemoryAccess + ?Sized> DirectMemoryScope<'_, M> {
-    /// Discovers and copies a vtable through this scope.
-    pub fn discover_vtable(
-        &self,
-        object: Address,
-        spec: VTableSpec,
-    ) -> Result<DiscoveredVTable, VTableError> {
-        discover_scoped(self, object, spec)
-    }
-}
-
-fn discover<R: VTableReader + ?Sized>(
-    reader: &R,
     object: Address,
     spec: VTableSpec,
 ) -> Result<DiscoveredVTable, VTableError> {
     let read_word = |address: Result<Address, MemoryError>, read| {
         address
-            .and_then(|address| reader.read_word(address))
+            .and_then(|address| scope.read_value::<usize>(address))
             .map_err(|source| VTableError::Read { read, source })
     };
 
@@ -265,13 +175,13 @@ fn discover<R: VTableReader + ?Sized>(
         }
 
         let executable =
-            reader
-                .executable(entry)
-                .map_err(|source| VTableError::InvalidExecutable {
+            ExecutableAddress::from_scope(scope, entry, ExecutablePolicy::AnyExecutable).map_err(
+                |source| VTableError::InvalidExecutable {
                     slot,
                     address: entry,
                     source,
-                })?;
+                },
+            )?;
         entries.push(executable);
     }
 
@@ -291,7 +201,6 @@ fn discover<R: VTableReader + ?Sized>(
         requested_slot: spec.slot,
     })
 }
-
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -373,30 +282,6 @@ mod tests {
         }
     }
 
-    unsafe impl FaultContainedMemoryAccess for FakeMemory {
-        fn try_read_bytes_into(
-            &self,
-            address: Address,
-            output: &mut [u8],
-        ) -> Result<(), MemoryError> {
-            // SAFETY: copy first validates that the complete source lies in a
-            // fixture-owned allocation, so arbitrary addresses fail safely.
-            unsafe { self.copy(address, output) }
-        }
-
-        unsafe fn try_write_bytes_from(
-            &self,
-            address: Address,
-            _bytes: &[u8],
-        ) -> Result<(), MemoryError> {
-            Err(MemoryError::PermissionDenied {
-                address,
-                required: Access::WRITE,
-                actual: Access::READ,
-            })
-        }
-    }
-
     struct Fixture {
         _layout: Box<[usize]>,
         _object: Box<usize>,
@@ -454,7 +339,11 @@ mod tests {
                 code_section: code_section(),
             };
             // SAFETY: every region describes a live fixture allocation.
-            unsafe { discover_direct(&self.memory, self.object, spec) }
+            unsafe {
+                crate::memory::with_direct_memory_scope(&self.memory, |scope| {
+                    discover(scope, self.object, spec)
+                })
+            }
         }
     }
 
@@ -491,31 +380,10 @@ mod tests {
     }
 
     #[test]
-    fn scoped_discovery_copies_itanium_prefix() {
+    fn copies_itanium_prefix() {
         let fixture = Fixture::new(&[0, 0xbbbb], &[FIRST, 0]);
-        let spec = VTableSpec {
-            abi: CxxAbi::Itanium64,
-            slot: 0,
-            code_section: code_section(),
-        };
-        let found = unsafe {
-            crate::memory::with_direct_memory_scope(&fixture.memory, |scope| {
-                scope.discover_vtable(fixture.object, spec).unwrap()
-            })
-        };
+        let found = fixture.discover(CxxAbi::Itanium64, 0).unwrap();
         assert_eq!(found.prefix(), &[0, 0xbbbb]);
-        assert_eq!(found.entries().len(), 1);
-    }
-
-    #[test]
-    fn fault_contained_discovery_uses_the_same_algorithm() {
-        let fixture = Fixture::msvc(&[FIRST, UTF16_TAIL]);
-        let spec = VTableSpec {
-            abi: CxxAbi::Msvc64,
-            slot: 0,
-            code_section: code_section(),
-        };
-        let found = discover_fault_contained(&fixture.memory, fixture.object, spec).unwrap();
         assert_eq!(found.entries().len(), 1);
     }
 

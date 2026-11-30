@@ -6,8 +6,7 @@ use std::ops::Range;
 use thiserror::Error;
 
 use crate::memory::{
-    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope,
-    FaultContainedMemoryAccess, MemoryError,
+    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, MemoryError,
 };
 use crate::module::{LoadedModule, Section};
 
@@ -61,81 +60,6 @@ fn check_permission(
         .and_then(|start| AddressRange::from_bounds(start, checked_address(range.end)?))
         .and_then(|range| check_range(range, access))
         .map_err(PlanEvaluationErrorCause::Memory)
-}
-
-/// Adapts checked, direct access to [`PlanMemory`].
-///
-/// # Safety
-///
-/// For every address that the evaluated plan can derive, the complete range
-/// must remain mapped, readable, initialized, and synchronized until the plan
-/// finishes evaluating.
-pub struct DirectPlanMemory<'a, M: ?Sized> {
-    memory: &'a M,
-    max_regions_per_read: usize,
-    module: Option<PlanModule<'a>>,
-}
-
-impl<'a, M: DirectMemoryAccess + ?Sized> DirectPlanMemory<'a, M> {
-    /// Creates a portable-plan adapter over direct process memory.
-    ///
-    /// # Safety
-    ///
-    /// The caller must uphold the type-level safety contract for every read
-    /// requested through this adapter.
-    pub const unsafe fn new(memory: &'a M, max_regions_per_read: usize) -> Self {
-        Self {
-            memory,
-            max_regions_per_read,
-            module: None,
-        }
-    }
-
-    /// Scopes module and code-section assertions to `module`.
-    pub const fn with_module(mut self, module: PlanModule<'a>) -> Self {
-        self.module = Some(module);
-        self
-    }
-}
-
-impl<M: DirectMemoryAccess + ?Sized> PlanMemory for DirectPlanMemory<'_, M> {
-    type Error = MemoryError;
-
-    fn check_permission(
-        &self,
-        range: Range<u64>,
-        permission: Permission,
-    ) -> Result<(), PlanEvaluationErrorCause<MemoryError>> {
-        check_permission(range, permission, |range, access| {
-            self.memory
-                .check_range(range, access, self.max_regions_per_read)
-        })
-    }
-
-    fn module_contains(&self, address: u64) -> Option<bool> {
-        self.module.map(|module| module.contains(address))
-    }
-
-    fn code_section(&self) -> Option<Range<u64>> {
-        self.module.map(PlanModule::code_section)
-    }
-
-    fn read_exact(
-        &self,
-        target_address: u64,
-        _purpose: ReadPurpose,
-        destination: &mut [u8],
-    ) -> Result<(), Self::Error> {
-        let address = checked_address(target_address)?;
-        self.memory.check_range(
-            address.checked_range(destination.len())?,
-            Access::READ,
-            self.max_regions_per_read,
-        )?;
-        // SAFETY: construction of this adapter delegates the direct-read
-        // contract to its caller, and the complete range was preflighted.
-        unsafe { self.memory.read_bytes_into(address, destination) }
-    }
 }
 
 /// Adapts a branded direct-memory scope to [`PlanMemory`].
@@ -199,67 +123,6 @@ impl<M: DirectMemoryAccess + ?Sized> PlanMemory for ScopedPlanMemory<'_, '_, M> 
     }
 }
 
-/// Adapts fault-contained memory access to [`PlanMemory`].
-pub struct FaultContainedPlanMemory<'a, M: ?Sized> {
-    memory: &'a M,
-    max_regions_per_read: usize,
-    module: Option<PlanModule<'a>>,
-}
-
-impl<'a, M: FaultContainedMemoryAccess + ?Sized> FaultContainedPlanMemory<'a, M> {
-    pub const fn new(memory: &'a M, max_regions_per_read: usize) -> Self {
-        Self {
-            memory,
-            max_regions_per_read,
-            module: None,
-        }
-    }
-
-    /// Scopes module and code-section assertions to `module`.
-    pub const fn with_module(mut self, module: PlanModule<'a>) -> Self {
-        self.module = Some(module);
-        self
-    }
-}
-
-impl<M: FaultContainedMemoryAccess + ?Sized> PlanMemory for FaultContainedPlanMemory<'_, M> {
-    type Error = MemoryError;
-
-    fn check_permission(
-        &self,
-        range: Range<u64>,
-        permission: Permission,
-    ) -> Result<(), PlanEvaluationErrorCause<MemoryError>> {
-        check_permission(range, permission, |range, access| {
-            self.memory
-                .check_range(range, access, self.max_regions_per_read)
-        })
-    }
-
-    fn module_contains(&self, address: u64) -> Option<bool> {
-        self.module.map(|module| module.contains(address))
-    }
-
-    fn code_section(&self) -> Option<Range<u64>> {
-        self.module.map(PlanModule::code_section)
-    }
-
-    fn read_exact(
-        &self,
-        target_address: u64,
-        _purpose: ReadPurpose,
-        destination: &mut [u8],
-    ) -> Result<(), Self::Error> {
-        let address = checked_address(target_address)?;
-        self.memory.check_range(
-            address.checked_range(destination.len())?,
-            Access::READ,
-            self.max_regions_per_read,
-        )?;
-        self.memory.try_read_bytes_into(address, destination)
-    }
-}
-
 fn checked_address(address: u64) -> Result<Address, MemoryError> {
     usize::try_from(address)
         .map(Address::new)
@@ -284,21 +147,6 @@ impl<'a> MethodPlan<'a> {
         self.steps
     }
 
-    /// # Safety
-    ///
-    /// Every range read, including ranges derived by earlier steps, must stay
-    /// live, mapped, readable, initialized, and synchronized for the call.
-    pub unsafe fn evaluate_direct<M: DirectMemoryAccess + ?Sized>(
-        self,
-        memory: &M,
-        start: Address,
-        limits: MethodLimits,
-    ) -> Result<MethodValue, MethodError> {
-        // SAFETY: this method has the same contract as the adapter constructor.
-        let memory = unsafe { DirectPlanMemory::new(memory, limits.max_regions_per_read) };
-        self.evaluate(&memory, start, limits)
-    }
-
     pub fn evaluate_scoped<M: DirectMemoryAccess + ?Sized>(
         self,
         scope: &DirectMemoryScope<'_, M>,
@@ -307,19 +155,6 @@ impl<'a> MethodPlan<'a> {
     ) -> Result<MethodValue, MethodError> {
         self.evaluate(
             &ScopedPlanMemory::new(scope, limits.max_regions_per_read),
-            start,
-            limits,
-        )
-    }
-
-    pub fn evaluate_fault_contained<M: FaultContainedMemoryAccess + ?Sized>(
-        self,
-        memory: &M,
-        start: Address,
-        limits: MethodLimits,
-    ) -> Result<MethodValue, MethodError> {
-        self.evaluate(
-            &FaultContainedPlanMemory::new(memory, limits.max_regions_per_read),
             start,
             limits,
         )
@@ -744,7 +579,7 @@ const fn architecture_from_plan(architecture: TargetArchitecture) -> Architectur
 mod tests {
     use super::*;
     use crate::memory::testing::FakeMemory;
-    use crate::memory::{MemoryRegion, RegionKind};
+    use crate::memory::{with_direct_memory_scope, MemoryRegion, RegionKind};
 
     const BASE: Address = Address::new(0x1000);
 
@@ -764,19 +599,54 @@ mod tests {
         memory
     }
 
-    fn evaluate_fault(bytes: &[u8], steps: &[MethodStep]) -> Result<MethodValue, MethodError> {
-        MethodPlan::new(steps).evaluate_fault_contained(
-            &memory(bytes),
-            BASE,
-            MethodLimits::default(),
-        )
+    fn scoped<R>(
+        memory: &FakeMemory,
+        operation: impl FnOnce(&DirectMemoryScope<'_, FakeMemory>) -> R,
+    ) -> R {
+        // SAFETY: FakeMemory owns stable initialized storage for the scope.
+        unsafe { with_direct_memory_scope(memory, |scope| operation(scope)) }
+    }
+
+    fn evaluate_with(
+        memory: &FakeMemory,
+        steps: &[MethodStep],
+        limits: MethodLimits,
+    ) -> Result<MethodValue, MethodError> {
+        scoped(memory, |scope| {
+            MethodPlan::new(steps).evaluate_scoped(scope, BASE, limits)
+        })
+    }
+
+    fn evaluate_method(bytes: &[u8], steps: &[MethodStep]) -> Result<MethodValue, MethodError> {
+        evaluate_with(&memory(bytes), steps, MethodLimits::default())
+    }
+
+    fn evaluate_plan(
+        memory: &FakeMemory,
+        plan: &Plan,
+        module: Option<PlanModule<'_>>,
+    ) -> Result<PlanValue, PlanEvaluationErrorCause<MemoryError>> {
+        scoped(memory, |scope| {
+            let adapter = ScopedPlanMemory::new(scope, 1);
+            let adapter = match module {
+                Some(module) => adapter.with_module(module),
+                None => adapter,
+            };
+            plan.evaluate(
+                &adapter,
+                BASE.get() as u64,
+                native_target_context(),
+                PlanLimits::default(),
+            )
+            .map_err(|error| error.cause)
+        })
     }
 
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn resolves_signed_x86_displacement() {
         assert_eq!(
-            evaluate_fault(
+            evaluate_method(
                 &(-8_i32).to_le_bytes(),
                 &[MethodStep::X86ResolvePcRelative {
                     displacement_offset: 0,
@@ -792,7 +662,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     fn follows_x86_branch_without_overreading() {
         assert_eq!(
-            evaluate_fault(&[0xeb, 0xfe], &[MethodStep::X86FollowDirectBranch]).unwrap(),
+            evaluate_method(&[0xeb, 0xfe], &[MethodStep::X86FollowDirectBranch]).unwrap(),
             MethodValue::Address(BASE)
         );
     }
@@ -800,7 +670,7 @@ mod tests {
     #[test]
     fn reads_pointers_and_owned_scalars() {
         assert_eq!(
-            evaluate_fault(
+            evaluate_method(
                 &0x1234_usize.to_le_bytes(),
                 &[MethodStep::ReadPointer { offset: 0 }]
             )
@@ -808,7 +678,7 @@ mod tests {
             MethodValue::Address(Address::new(0x1234))
         );
         assert_eq!(
-            evaluate_fault(
+            evaluate_method(
                 &[0x34, 0x12],
                 &[MethodStep::ReadUnsigned {
                     offset: 0,
@@ -819,7 +689,7 @@ mod tests {
             MethodValue::Unsigned(0x1234)
         );
 
-        let null = evaluate_fault(
+        let null = evaluate_method(
             &[0; size_of::<usize>()],
             &[MethodStep::ReadPointer { offset: 0 }],
         )
@@ -833,7 +703,7 @@ mod tests {
     #[test]
     #[cfg(target_arch = "x86_64")]
     fn preserves_typed_step_context() {
-        let error = evaluate_fault(&[0x90], &[MethodStep::X86FollowDirectBranch]).unwrap_err();
+        let error = evaluate_method(&[0x90], &[MethodStep::X86FollowDirectBranch]).unwrap_err();
         assert_eq!(error.step_index, 0);
         assert_eq!(error.operation, MethodOperation::X86FollowDirectBranch);
         assert!(matches!(
@@ -848,9 +718,12 @@ mod tests {
             max_steps: 1,
             ..MethodLimits::default()
         };
-        let error = MethodPlan::new(&[MethodStep::Add(1), MethodStep::Add(1)])
-            .evaluate_fault_contained(&memory(&[0]), BASE, limits)
-            .unwrap_err();
+        let error = evaluate_with(
+            &memory(&[0]),
+            &[MethodStep::Add(1), MethodStep::Add(1)],
+            limits,
+        )
+        .unwrap_err();
         assert!(matches!(
             error.cause,
             MethodErrorCause::StepLimitExceeded { .. }
@@ -862,11 +735,14 @@ mod tests {
                 max_instruction_bytes: 1,
                 ..MethodLimits::default()
             };
-            let error = MethodPlan::new(&[MethodStep::X86ResolvePcRelative {
-                displacement_offset: 0,
-                instruction_length: 4,
-            }])
-            .evaluate_fault_contained(&memory(&[0; 4]), BASE, limits)
+            let error = evaluate_with(
+                &memory(&[0; 4]),
+                &[MethodStep::X86ResolvePcRelative {
+                    displacement_offset: 0,
+                    instruction_length: 4,
+                }],
+                limits,
+            )
             .unwrap_err();
             assert!(matches!(
                 error.cause,
@@ -874,7 +750,7 @@ mod tests {
             ));
         }
 
-        let error = evaluate_fault(
+        let error = evaluate_method(
             &[1],
             &[
                 MethodStep::ReadUnsigned {
@@ -895,7 +771,7 @@ mod tests {
 
     #[test]
     fn memory_failures_remain_typed() {
-        let error = evaluate_fault(&[0], &[MethodStep::ReadPointer { offset: 0 }]).unwrap_err();
+        let error = evaluate_method(&[0], &[MethodStep::ReadPointer { offset: 0 }]).unwrap_err();
         assert!(matches!(error.cause, MethodErrorCause::Memory(_)));
     }
 
@@ -908,7 +784,7 @@ mod tests {
         #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
         let step = MethodStep::X86FollowDirectBranch;
 
-        let error = evaluate_fault(&[0; 8], &[step]).unwrap_err();
+        let error = evaluate_method(&[0; 8], &[step]).unwrap_err();
         assert_eq!(error.step_index, 0);
         assert!(matches!(
             error.cause,
@@ -937,11 +813,14 @@ mod tests {
             max_regions_per_read: 1,
             ..MethodLimits::default()
         };
-        let error = MethodPlan::new(&[MethodStep::X86ResolvePcRelative {
-            displacement_offset: 0,
-            instruction_length: 4,
-        }])
-        .evaluate_fault_contained(&memory, BASE, limits)
+        let error = evaluate_with(
+            &memory,
+            &[MethodStep::X86ResolvePcRelative {
+                displacement_offset: 0,
+                instruction_length: 4,
+            }],
+            limits,
+        )
         .unwrap_err();
         assert!(matches!(
             error.cause,
@@ -950,7 +829,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_plan_uses_fault_contained_adapter() {
+    fn canonical_plan_uses_scoped_adapter() {
         let plan = Plan::new(
             PlanValueKind::Unsigned,
             vec![PlanStep::ReadUnsigned {
@@ -959,53 +838,14 @@ mod tests {
             }],
         );
         assert_eq!(
-            plan.evaluate(
-                &FaultContainedPlanMemory::new(&memory(&[0x34, 0x12]), 1),
-                BASE.get() as u64,
-                native_target_context(),
-                PlanLimits::default(),
-            )
-            .unwrap(),
+            evaluate_plan(&memory(&[0x34, 0x12]), &plan, None).unwrap(),
             PlanValue::Unsigned(0x1234)
         );
     }
 
     #[test]
-    fn canonical_plan_uses_direct_and_scoped_adapters() {
-        use crate::memory::with_direct_memory_scope;
-
-        let memory = memory(&[0x34, 0x12]);
-        let plan = Plan::new(
-            PlanValueKind::Unsigned,
-            vec![PlanStep::ReadUnsigned {
-                offset: 0,
-                width: PlanIntegerWidth::U16,
-            }],
-        );
-        let evaluate = |memory: &dyn PlanMemory<Error = MemoryError>| {
-            plan.evaluate(
-                memory,
-                BASE.get() as u64,
-                native_target_context(),
-                PlanLimits::default(),
-            )
-            .unwrap()
-        };
-
-        // SAFETY: FakeMemory owns stable initialized storage for the evaluation.
-        let direct = unsafe { DirectPlanMemory::new(&memory, 1) };
-        assert_eq!(evaluate(&direct), PlanValue::Unsigned(0x1234));
-
-        // SAFETY: FakeMemory owns stable initialized storage for the scope.
-        let scoped = unsafe {
-            with_direct_memory_scope(&memory, |scope| evaluate(&ScopedPlanMemory::new(scope, 1)))
-        };
-        assert_eq!(scoped, PlanValue::Unsigned(0x1234));
-    }
-
-    #[test]
-    fn adapters_answer_assertion_facts_from_module_and_mappings() {
-        use crate::memory::{with_direct_memory_scope, ModuleId};
+    fn adapter_answers_assertion_facts_from_module_and_mappings() {
+        use crate::memory::ModuleId;
         use crate::module::{ImageFormat, SectionKind};
         use scan_plan::Assertion;
 
@@ -1025,56 +865,37 @@ mod tests {
             }],
         };
         let plan_module = PlanModule::new(&module, &module.sections[0]);
-        let check = |memory: &dyn PlanMemory<Error = MemoryError>, offset: u64, assertion| {
-            Plan::new(PlanValueKind::Address, vec![PlanStep::Assert(assertion)])
-                .evaluate(
-                    memory,
-                    BASE.get() as u64 + offset,
-                    native_target_context(),
-                    PlanLimits::default(),
-                )
-                .map_err(|error| error.cause)
-        };
-        let checks = |memory: &dyn PlanMemory<Error = MemoryError>| {
-            assert!(check(memory, 0, Assertion::InCodeSection).is_ok());
-            assert!(matches!(
-                check(memory, 0x10, Assertion::InCodeSection),
-                Err(PlanEvaluationErrorCause::AssertionFailed { .. })
-            ));
-            assert!(check(memory, 0x1f, Assertion::ModuleRange).is_ok());
-            assert!(check(memory, 0x20, Assertion::ModuleRange).is_err());
-            assert!(check(memory, 0, Assertion::Readable(0x20)).is_ok());
-            assert!(matches!(
-                check(memory, 0, Assertion::Readable(0x21)),
-                Err(PlanEvaluationErrorCause::Memory(_))
-            ));
-            assert!(check(memory, 0, Assertion::Writable(1)).is_err());
+        let check = |module, offset: i64, assertion| {
+            let plan = Plan::new(
+                PlanValueKind::Address,
+                vec![PlanStep::Add { offset }, PlanStep::Assert(assertion)],
+            );
+            evaluate_plan(&memory, &plan, module)
         };
 
-        // SAFETY: FakeMemory owns stable initialized storage for the evaluation.
-        checks(&unsafe { DirectPlanMemory::new(&memory, 1) }.with_module(plan_module));
-        checks(&FaultContainedPlanMemory::new(&memory, 1).with_module(plan_module));
-        // SAFETY: FakeMemory owns stable initialized storage for the scope.
-        unsafe {
-            with_direct_memory_scope(&memory, |scope| {
-                checks(&ScopedPlanMemory::new(scope, 1).with_module(plan_module));
-                assert!(matches!(
-                    check(
-                        &ScopedPlanMemory::new(scope, 1),
-                        0,
-                        Assertion::InCodeSection
-                    ),
-                    Err(PlanEvaluationErrorCause::UnsupportedAssertion)
-                ));
-            });
-        }
+        let module = Some(plan_module);
+        assert!(check(module, 0, Assertion::InCodeSection).is_ok());
+        assert!(matches!(
+            check(module, 0x10, Assertion::InCodeSection),
+            Err(PlanEvaluationErrorCause::AssertionFailed { .. })
+        ));
+        assert!(check(module, 0x1f, Assertion::ModuleRange).is_ok());
+        assert!(check(module, 0x20, Assertion::ModuleRange).is_err());
+        assert!(check(module, 0, Assertion::Readable(0x20)).is_ok());
+        assert!(matches!(
+            check(module, 0, Assertion::Readable(0x21)),
+            Err(PlanEvaluationErrorCause::Memory(_))
+        ));
+        assert!(check(module, 0, Assertion::Writable(1)).is_err());
+        assert!(matches!(
+            check(None, 0, Assertion::InCodeSection),
+            Err(PlanEvaluationErrorCause::UnsupportedAssertion)
+        ));
     }
 
     #[test]
     #[cfg(target_arch = "x86_64")]
-    fn new_steps_agree_across_adapters_and_method_plans() {
-        use crate::memory::with_direct_memory_scope;
-
+    fn new_steps_agree_between_plans_and_method_plans() {
         let bytes = [0x83, 0x3d, 0xf0, 0xff, 0xff, 0xff, 0x01];
         let memory = memory(&bytes);
         for (step, result, expected) in [
@@ -1096,33 +917,9 @@ mod tests {
             ),
         ] {
             let plan = Plan::new(result, vec![step.to_plan_step().unwrap()]);
-            let evaluate = |memory: &dyn PlanMemory<Error = MemoryError>| {
-                plan.evaluate(
-                    memory,
-                    BASE.get() as u64,
-                    native_target_context(),
-                    PlanLimits::default(),
-                )
-                .unwrap()
-            };
+            assert_eq!(evaluate_plan(&memory, &plan, None).unwrap(), expected);
             assert_eq!(
-                evaluate(&FaultContainedPlanMemory::new(&memory, 1)),
-                expected
-            );
-            // SAFETY: FakeMemory owns stable initialized storage for all reads.
-            assert_eq!(
-                evaluate(&unsafe { DirectPlanMemory::new(&memory, 1) }),
-                expected
-            );
-            // SAFETY: FakeMemory owns stable initialized storage for the scope.
-            let scoped = unsafe {
-                with_direct_memory_scope(&memory, |scope| {
-                    evaluate(&ScopedPlanMemory::new(scope, 1))
-                })
-            };
-            assert_eq!(scoped, expected);
-            assert_eq!(
-                evaluate_fault(&bytes, &[step]).unwrap(),
+                evaluate_method(&bytes, &[step]).unwrap(),
                 MethodValue::from_plan(expected).unwrap()
             );
         }

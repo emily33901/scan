@@ -6,9 +6,8 @@ use std::ptr::NonNull;
 use thiserror::Error;
 
 use super::{
-    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryAccessExt, DirectMemoryScope,
-    FaultContainedMemoryAccess, FaultContainedMemoryAccessExt, ForeignMut, ForeignRef, MemoryError,
-    MemoryMap, DEFAULT_MAX_REGIONS,
+    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, ForeignMut, ForeignRef,
+    MemoryError, MemoryMap, DEFAULT_MAX_REGIONS,
 };
 
 /// Accepted representations of an empty foreign vector.
@@ -52,35 +51,6 @@ pub struct ForeignSpan {
 }
 
 impl ForeignSpan {
-    /// Copies and validates vector metadata using direct process access.
-    ///
-    /// # Safety
-    ///
-    /// The caller must uphold the direct backend's validity and synchronization
-    /// requirements for every metadata read and for the element-range preflight.
-    pub unsafe fn from_direct<M: DirectMemoryAccess + ?Sized>(
-        memory: &M,
-        vector: Address,
-        layout: ForeignVectorLayout,
-        access: Access,
-    ) -> Result<Self, ForeignSpanError> {
-        // SAFETY: the caller upholds the direct-access contract for each
-        // metadata field, including the field at `begin_offset`.
-        let begin = unsafe { read_pointer_direct(memory, vector, layout.begin_offset, "begin")? };
-        // SAFETY: the caller upholds the direct-access contract for each
-        // metadata field, including the field at `end_offset`.
-        let end = unsafe { read_pointer_direct(memory, vector, layout.end_offset, "end")? };
-        let capacity = match layout.capacity_offset {
-            Some(offset) => {
-                // SAFETY: the caller upholds the direct-access contract for
-                // every configured metadata field, including capacity.
-                Some(unsafe { read_pointer_direct(memory, vector, offset, "capacity")? })
-            }
-            None => None,
-        };
-        Self::validate(memory, begin, end, capacity, layout, access)
-    }
-
     /// Copies and validates vector metadata under an established direct scope.
     pub fn from_scope<M: DirectMemoryAccess + ?Sized>(
         scope: &DirectMemoryScope<'_, M>,
@@ -95,24 +65,6 @@ impl ForeignSpan {
             None => None,
         };
         Self::validate(scope.memory(), begin, end, capacity, layout, access)
-    }
-
-    /// Copies and validates vector metadata through a fault-contained backend.
-    pub fn from_fault_contained<M: FaultContainedMemoryAccess + ?Sized>(
-        memory: &M,
-        vector: Address,
-        layout: ForeignVectorLayout,
-        access: Access,
-    ) -> Result<Self, ForeignSpanError> {
-        let begin = read_pointer_fault_contained(memory, vector, layout.begin_offset, "begin")?;
-        let end = read_pointer_fault_contained(memory, vector, layout.end_offset, "end")?;
-        let capacity = match layout.capacity_offset {
-            Some(offset) => Some(read_pointer_fault_contained(
-                memory, vector, offset, "capacity",
-            )?),
-            None => None,
-        };
-        Self::validate(memory, begin, end, capacity, layout, access)
     }
 
     fn validate<M: MemoryMap + ?Sized>(
@@ -267,23 +219,6 @@ impl ForeignSpan {
         }
     }
 
-    /// Copies one element using direct process access.
-    ///
-    /// # Safety
-    ///
-    /// The caller must uphold the direct backend contract for the element.
-    pub unsafe fn read_direct<T: bytemuck::AnyBitPattern, M: DirectMemoryAccess + ?Sized>(
-        self,
-        memory: &M,
-        index: usize,
-    ) -> Result<T, ForeignSpanError> {
-        let address = self.element_address::<T>(index, Access::READ)?;
-        // SAFETY: `element_address` proves the requested element lies within
-        // the validated readable span; the caller upholds the backend's
-        // remaining lifetime and synchronization requirements.
-        unsafe { memory.read_value(address) }.map_err(ForeignSpanError::Memory)
-    }
-
     /// Copies one element under an established direct scope.
     pub fn read_scoped<T: bytemuck::AnyBitPattern, M: DirectMemoryAccess + ?Sized>(
         self,
@@ -292,39 +227,6 @@ impl ForeignSpan {
     ) -> Result<T, ForeignSpanError> {
         let address = self.element_address::<T>(index, Access::READ)?;
         scope.read_value(address).map_err(ForeignSpanError::Memory)
-    }
-
-    /// Copies one element through a fault-contained backend.
-    pub fn read_fault_contained<
-        T: bytemuck::AnyBitPattern,
-        M: FaultContainedMemoryAccess + ?Sized,
-    >(
-        self,
-        memory: &M,
-        index: usize,
-    ) -> Result<T, ForeignSpanError> {
-        let address = self.element_address::<T>(index, Access::READ)?;
-        memory
-            .try_read_value(address)
-            .map_err(ForeignSpanError::Memory)
-    }
-
-    /// Copies one element into foreign storage using direct access.
-    ///
-    /// # Safety
-    ///
-    /// Replacing the element bytes must preserve host program invariants.
-    pub unsafe fn write_direct<T: bytemuck::NoUninit, M: DirectMemoryAccess + ?Sized>(
-        self,
-        memory: &M,
-        index: usize,
-        value: &T,
-    ) -> Result<(), ForeignSpanError> {
-        let address = self.element_address::<T>(index, Access::WRITE)?;
-        // SAFETY: `element_address` proves the destination lies within the
-        // validated writable span, and the caller guarantees that replacing
-        // these bytes preserves the host program's invariants.
-        unsafe { memory.write_value(address, value) }.map_err(ForeignSpanError::Memory)
     }
 
     /// Copies one element into foreign storage under a direct scope.
@@ -346,47 +248,6 @@ impl ForeignSpan {
         unsafe { scope.write_bytes_from(address, bytes) }.map_err(ForeignSpanError::Memory)
     }
 
-    /// Copies one element through a fault-contained backend.
-    ///
-    /// # Safety
-    ///
-    /// Replacing the element bytes must preserve host program invariants.
-    pub unsafe fn write_fault_contained<
-        T: bytemuck::NoUninit,
-        M: FaultContainedMemoryAccess + ?Sized,
-    >(
-        self,
-        memory: &M,
-        index: usize,
-        value: &T,
-    ) -> Result<(), ForeignSpanError> {
-        let address = self.element_address::<T>(index, Access::WRITE)?;
-        // SAFETY: `element_address` proves the destination lies within the
-        // validated writable span, and the caller guarantees that replacing
-        // these bytes preserves the host program's invariants.
-        unsafe { memory.try_write_value(address, value) }.map_err(ForeignSpanError::Memory)
-    }
-
-    /// Performs one exact direct transfer for the entire span.
-    ///
-    /// # Safety
-    ///
-    /// Replacing all element bytes must preserve host program invariants.
-    pub unsafe fn write_all_direct<M: DirectMemoryAccess + ?Sized>(
-        self,
-        memory: &M,
-        bytes: &[u8],
-    ) -> Result<(), ForeignSpanError> {
-        self.check_bulk_write(bytes)?;
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        // SAFETY: `check_bulk_write` requires an exact-size transfer into the
-        // validated writable span, and the caller guarantees that replacing
-        // all element bytes preserves host invariants.
-        unsafe { memory.write_bytes_from(self.begin, bytes) }.map_err(ForeignSpanError::Memory)
-    }
-
     /// Performs one exact scoped transfer for the entire span.
     ///
     /// # Safety
@@ -405,26 +266,6 @@ impl ForeignSpan {
         // scope's validated writable span, and the caller guarantees that
         // replacing all element bytes preserves host invariants.
         unsafe { scope.write_bytes_from(self.begin, bytes) }.map_err(ForeignSpanError::Memory)
-    }
-
-    /// Performs one exact fault-contained transfer for the entire span.
-    ///
-    /// # Safety
-    ///
-    /// Replacing all element bytes must preserve host program invariants.
-    pub unsafe fn write_all_fault_contained<M: FaultContainedMemoryAccess + ?Sized>(
-        self,
-        memory: &M,
-        bytes: &[u8],
-    ) -> Result<(), ForeignSpanError> {
-        self.check_bulk_write(bytes)?;
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        // SAFETY: `check_bulk_write` requires an exact-size transfer into the
-        // validated writable span, and the caller guarantees that replacing
-        // all element bytes preserves host invariants.
-        unsafe { memory.try_write_bytes_from(self.begin, bytes) }.map_err(ForeignSpanError::Memory)
     }
 
     /// Converts this snapshot into a shared slice capability.
@@ -583,21 +424,6 @@ fn metadata_address(
         .map_err(|source| ForeignSpanError::Metadata { field, source })
 }
 
-unsafe fn read_pointer_direct<M: DirectMemoryAccess + ?Sized>(
-    memory: &M,
-    vector: Address,
-    offset: i64,
-    field: &'static str,
-) -> Result<Address, ForeignSpanError> {
-    let address = metadata_address(vector, offset, field)?;
-    // SAFETY: the caller guarantees that direct access to the requested
-    // metadata field is valid and synchronized; the checked address
-    // calculation above rules out arithmetic overflow.
-    unsafe { memory.read_value::<usize>(address) }
-        .map(Address::new)
-        .map_err(|source| ForeignSpanError::Metadata { field, source })
-}
-
 fn read_pointer_scoped<M: DirectMemoryAccess + ?Sized>(
     scope: &DirectMemoryScope<'_, M>,
     vector: Address,
@@ -607,19 +433,6 @@ fn read_pointer_scoped<M: DirectMemoryAccess + ?Sized>(
     let address = metadata_address(vector, offset, field)?;
     scope
         .read_value::<usize>(address)
-        .map(Address::new)
-        .map_err(|source| ForeignSpanError::Metadata { field, source })
-}
-
-fn read_pointer_fault_contained<M: FaultContainedMemoryAccess + ?Sized>(
-    memory: &M,
-    vector: Address,
-    offset: i64,
-    field: &'static str,
-) -> Result<Address, ForeignSpanError> {
-    let address = metadata_address(vector, offset, field)?;
-    memory
-        .try_read_value::<usize>(address)
         .map(Address::new)
         .map_err(|source| ForeignSpanError::Metadata { field, source })
 }
@@ -729,22 +542,23 @@ mod tests {
         }
     }
 
-    unsafe impl FaultContainedMemoryAccess for StableMemory {
-        fn try_read_bytes_into(
-            &self,
-            address: Address,
-            output: &mut [u8],
-        ) -> Result<(), MemoryError> {
-            unsafe { self.read_bytes_into(address, output) }
-        }
+    fn scoped<M: DirectMemoryAccess, R>(
+        memory: &M,
+        operation: impl FnOnce(&mut DirectMemoryScope<'_, M>) -> R,
+    ) -> R {
+        // SAFETY: test backends copy to and from stable, owned test storage.
+        unsafe { super::super::with_direct_memory_scope(memory, operation) }
+    }
 
-        unsafe fn try_write_bytes_from(
-            &self,
-            address: Address,
-            bytes: &[u8],
-        ) -> Result<(), MemoryError> {
-            unsafe { self.write_bytes_from(address, bytes) }
-        }
+    fn span_from<M: DirectMemoryAccess>(
+        memory: &M,
+        vector: Address,
+        layout: ForeignVectorLayout,
+        access: Access,
+    ) -> Result<ForeignSpan, ForeignSpanError> {
+        scoped(memory, |scope| {
+            ForeignSpan::from_scope(scope, vector, layout, access)
+        })
     }
 
     fn region<T>(value: &T, access: Access) -> MemoryRegion {
@@ -921,8 +735,7 @@ mod tests {
         let mixed_memory = StableMemory(vec![region(&mixed, Access::READ)]);
         let mixed_vector = Address::new(mixed.as_ptr() as usize);
         layout.empty_policy = EmptySpanPolicy::AllowNullOrNonNull;
-        let error =
-            unsafe { ForeignSpan::from_direct(&mixed_memory, mixed_vector, layout, Access::READ) };
+        let error = span_from(&mixed_memory, mixed_vector, layout, Access::READ);
         assert!(matches!(error, Err(ForeignSpanError::MixedNullMetadata)));
     }
 
@@ -940,16 +753,14 @@ mod tests {
         ] {
             let mut requested = layout();
             requested.empty_policy = policy;
-            let span = unsafe {
-                ForeignSpan::from_direct(&memory, vector, requested, Access::READ).unwrap()
-            };
+            let span = span_from(&memory, vector, requested, Access::READ).unwrap();
             assert!(span.is_empty());
         }
 
         let mut require_null = layout();
         require_null.empty_policy = EmptySpanPolicy::RequireNull;
         assert!(matches!(
-            unsafe { ForeignSpan::from_direct(&memory, vector, require_null, Access::READ) },
+            span_from(&memory, vector, require_null, Access::READ),
             Err(ForeignSpanError::EmptyPolicyViolation {
                 policy: EmptySpanPolicy::RequireNull
             })
@@ -960,15 +771,13 @@ mod tests {
         let mut no_capacity = layout();
         no_capacity.capacity_offset = None;
         no_capacity.empty_policy = EmptySpanPolicy::RequireNull;
-        let span = unsafe {
-            ForeignSpan::from_direct(
-                &memory,
-                Address::new(null_metadata_without_capacity.as_ptr() as usize),
-                no_capacity,
-                Access::READ,
-            )
-            .unwrap()
-        };
+        let span = span_from(
+            &memory,
+            Address::new(null_metadata_without_capacity.as_ptr() as usize),
+            no_capacity,
+            Access::READ,
+        )
+        .unwrap();
         assert!(span.is_empty());
     }
 
@@ -987,14 +796,12 @@ mod tests {
                 region(&metadata, Access::READ),
                 region(&elements, Access::READ),
             ]);
-            let result = unsafe {
-                ForeignSpan::from_direct(
-                    &memory,
-                    Address::new(metadata.as_ptr() as usize),
-                    layout,
-                    Access::READ,
-                )
-            };
+            let result = span_from(
+                &memory,
+                Address::new(metadata.as_ptr() as usize),
+                layout,
+                Access::READ,
+            );
             match expected {
                 "reversed" => assert!(matches!(
                     result,
@@ -1017,14 +824,12 @@ mod tests {
             region(&metadata, Access::READ),
             region(&elements, Access::READ),
         ]);
-        let result = unsafe {
-            ForeignSpan::from_direct(
-                &memory,
-                Address::new(metadata.as_ptr() as usize),
-                layout,
-                Access::READ,
-            )
-        };
+        let result = span_from(
+            &memory,
+            Address::new(metadata.as_ptr() as usize),
+            layout,
+            Access::READ,
+        );
         assert!(matches!(
             result,
             Err(ForeignSpanError::ElementLimitExceeded { .. })
@@ -1042,14 +847,12 @@ mod tests {
             region(&bytes, Access::READ),
         ]);
         assert!(matches!(
-            unsafe {
-                ForeignSpan::from_direct(
-                    &metadata_memory,
-                    Address::new(misaligned.as_ptr() as usize),
-                    layout(),
-                    Access::READ,
-                )
-            },
+            span_from(
+                &metadata_memory,
+                Address::new(misaligned.as_ptr() as usize),
+                layout(),
+                Access::READ,
+            ),
             Err(ForeignSpanError::Memory(MemoryError::Misaligned { .. }))
         ));
 
@@ -1059,14 +862,12 @@ mod tests {
             region(&bytes, Access::READ),
         ]);
         assert!(matches!(
-            unsafe {
-                ForeignSpan::from_direct(
-                    &metadata_memory,
-                    Address::new(indivisible_capacity.as_ptr() as usize),
-                    layout(),
-                    Access::READ,
-                )
-            },
+            span_from(
+                &metadata_memory,
+                Address::new(indivisible_capacity.as_ptr() as usize),
+                layout(),
+                Access::READ,
+            ),
             Err(ForeignSpanError::IndivisibleCapacity { .. })
         ));
 
@@ -1077,14 +878,12 @@ mod tests {
         byte_layout.element_alignment = 1;
         byte_layout.max_elements = usize::MAX;
         assert!(matches!(
-            unsafe {
-                ForeignSpan::from_direct(
-                    &StableMemory(vec![region(&excessive, Access::READ)]),
-                    Address::new(excessive.as_ptr() as usize),
-                    byte_layout,
-                    Access::READ,
-                )
-            },
+            span_from(
+                &StableMemory(vec![region(&excessive, Access::READ)]),
+                Address::new(excessive.as_ptr() as usize),
+                byte_layout,
+                Access::READ,
+            ),
             Err(ForeignSpanError::ByteLengthExceeded { .. })
         ));
     }
@@ -1101,9 +900,7 @@ mod tests {
             region_range(begin, 4, Access::READ),
             region_range(begin + 4, 8, Access::READ),
         ]);
-        assert!(
-            unsafe { ForeignSpan::from_direct(&adjacent, vector, layout(), Access::READ) }.is_ok()
-        );
+        assert!(span_from(&adjacent, vector, layout(), Access::READ).is_ok());
 
         let gap = StableMemory(vec![
             region(&metadata, Access::READ),
@@ -1111,7 +908,7 @@ mod tests {
             region_range(begin + 8, 4, Access::READ),
         ]);
         assert!(matches!(
-            unsafe { ForeignSpan::from_direct(&gap, vector, layout(), Access::READ) },
+            span_from(&gap, vector, layout(), Access::READ),
             Err(ForeignSpanError::Memory(MemoryError::Unmapped { .. }))
         ));
 
@@ -1120,9 +917,7 @@ mod tests {
             region(&elements, Access::READ),
         ]);
         assert!(matches!(
-            unsafe {
-                ForeignSpan::from_direct(&read_only, vector, layout(), Access::READ | Access::WRITE)
-            },
+            span_from(&read_only, vector, layout(), Access::READ | Access::WRITE),
             Err(ForeignSpanError::Memory(
                 MemoryError::PermissionDenied { .. }
             ))
@@ -1168,27 +963,30 @@ mod tests {
             region(&metadata, Access::READ),
             region(&elements, Access::READ | Access::WRITE),
         ]);
-        let span = unsafe {
-            ForeignSpan::from_direct(
-                &memory,
-                Address::new(metadata.as_ptr() as usize),
-                layout,
-                Access::READ | Access::WRITE,
-            )
-            .unwrap()
-        };
+        let span = span_from(
+            &memory,
+            Address::new(metadata.as_ptr() as usize),
+            layout,
+            Access::READ | Access::WRITE,
+        )
+        .unwrap();
         assert!(matches!(
-            unsafe { span.write_all_direct(&memory, &[0; 4]) },
+            scoped(&memory, |scope| unsafe {
+                span.write_all_scoped(scope, &[0; 4])
+            }),
             Err(ForeignSpanError::BulkLengthMismatch { .. })
         ));
-        unsafe { span.write_direct(&memory, 1, &77_u32).unwrap() };
+        scoped(&memory, |scope| unsafe {
+            span.write_scoped(scope, 1, &77_u32)
+        })
+        .unwrap();
         assert_eq!(elements[1], 77);
 
         let replacement = [1_u32, 2, 3];
-        unsafe {
-            span.write_all_direct(&memory, bytemuck::cast_slice(&replacement))
-                .unwrap()
-        };
+        scoped(&memory, |scope| unsafe {
+            span.write_all_scoped(scope, bytemuck::cast_slice(&replacement))
+        })
+        .unwrap();
         assert_eq!(elements, replacement);
 
         let partial = PartialWriteMemory {
@@ -1196,7 +994,9 @@ mod tests {
             bytes_written: 5,
         };
         assert_eq!(
-            unsafe { span.write_all_direct(&partial, &[0; 12]) },
+            scoped(&partial, |scope| unsafe {
+                span.write_all_scoped(scope, &[0; 12])
+            }),
             Err(ForeignSpanError::Memory(MemoryError::PartialWrite {
                 expected: 12,
                 actual: 5,
@@ -1273,14 +1073,12 @@ mod tests {
         let metadata = [0_usize; 3];
         let memory = StableMemory(vec![region(&metadata, Access::empty())]);
         assert!(matches!(
-            unsafe {
-                ForeignSpan::from_direct(
-                    &memory,
-                    Address::new(metadata.as_ptr() as usize),
-                    layout(),
-                    Access::READ,
-                )
-            },
+            span_from(
+                &memory,
+                Address::new(metadata.as_ptr() as usize),
+                layout(),
+                Access::READ,
+            ),
             Err(ForeignSpanError::Metadata {
                 field: "begin",
                 source: MemoryError::PermissionDenied { .. }

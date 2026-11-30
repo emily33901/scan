@@ -366,143 +366,8 @@ pub trait DirectMemoryAccess: MemoryMap {
     unsafe fn write_bytes_from(&self, address: Address, bytes: &[u8]) -> Result<(), MemoryError>;
 }
 
-/// A memory backend whose read implementation contains invalid-address faults.
-///
-/// # Safety
-///
-/// An implementation must accept arbitrary address/length inputs without
-/// causing Rust undefined behavior or a native memory fault. `Ok(())` may be
-/// returned only after an exact transfer. Reads are safe; writes remain unsafe
-/// because mapping checks cannot establish foreign program invariants.
-pub unsafe trait FaultContainedMemoryAccess: MemoryMap {
-    fn try_read_bytes_into(&self, address: Address, output: &mut [u8]) -> Result<(), MemoryError>;
-
-    /// Attempts an exact fault-contained write.
-    ///
-    /// # Safety
-    ///
-    /// Replacing the destination bytes must preserve all foreign program
-    /// invariants even though invalid-address faults are contained.
-    unsafe fn try_write_bytes_from(
-        &self,
-        address: Address,
-        bytes: &[u8],
-    ) -> Result<(), MemoryError>;
-}
-
 /// Default bound for a complete-range mapping walk.
 pub const DEFAULT_MAX_REGIONS: usize = 1_024;
-
-/// Typed operations built on a direct-copy backend.
-///
-/// Raw direct reads cannot be called from safe code:
-///
-/// ```compile_fail
-/// use scan::memory::{Address, DirectMemoryAccessExt, ProcessMemory};
-///
-/// let memory = ProcessMemory::new();
-/// let _: u32 = memory.read_value(Address::new(1)).unwrap();
-/// ```
-///
-/// Types with invalid bit patterns are rejected at compile time:
-///
-/// ```compile_fail
-/// use scan::memory::{Address, DirectMemoryAccessExt, ProcessMemory};
-///
-/// let memory = ProcessMemory::new();
-/// let _: bool = unsafe { memory.read_value(Address::new(1)).unwrap() };
-/// ```
-pub trait DirectMemoryAccessExt: DirectMemoryAccess {
-    /// Copies a value from a foreign address.
-    ///
-    /// # Safety
-    ///
-    /// The caller must uphold [`DirectMemoryAccess::read_bytes_into`] for the
-    /// complete value range. `T: AnyBitPattern` guarantees that an exact byte
-    /// transfer is a valid `T`; it does not establish source lifetime.
-    unsafe fn read_value<T: bytemuck::AnyBitPattern>(
-        &self,
-        address: Address,
-    ) -> Result<T, MemoryError> {
-        let mut value = MaybeUninit::<T>::uninit();
-        let len = size_of::<T>();
-        if len == 0 {
-            return Err(MemoryError::ZeroLength);
-        }
-        // SAFETY: MaybeUninit<T> may be viewed as writable bytes. T is only
-        // constructed after the backend reports an exact successful transfer.
-        let output =
-            unsafe { std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), len) };
-        // SAFETY: delegated to this method's caller.
-        unsafe { self.read_bytes_into(address, output)? };
-        // SAFETY: the backend's contract promises exact initialization on Ok,
-        // and AnyBitPattern makes every initialized bit pattern valid for T.
-        Ok(unsafe { value.assume_init() })
-    }
-
-    /// Copies the initialized representation of a value to a foreign address.
-    ///
-    /// # Safety
-    ///
-    /// The caller must uphold [`DirectMemoryAccess::write_bytes_from`] and
-    /// guarantee that replacing the destination bytes preserves all foreign
-    /// program invariants.
-    unsafe fn write_value<T: bytemuck::NoUninit>(
-        &self,
-        address: Address,
-        value: &T,
-    ) -> Result<(), MemoryError> {
-        let bytes = bytemuck::bytes_of(value);
-        if bytes.is_empty() {
-            return Err(MemoryError::ZeroLength);
-        }
-        // SAFETY: delegated to this method's caller.
-        unsafe { self.write_bytes_from(address, bytes) }
-    }
-}
-
-impl<M: DirectMemoryAccess + ?Sized> DirectMemoryAccessExt for M {}
-
-/// Typed operations built on a fault-contained backend.
-pub trait FaultContainedMemoryAccessExt: FaultContainedMemoryAccess {
-    fn try_read_value<T: bytemuck::AnyBitPattern>(
-        &self,
-        address: Address,
-    ) -> Result<T, MemoryError> {
-        let mut value = MaybeUninit::<T>::uninit();
-        let len = size_of::<T>();
-        if len == 0 {
-            return Err(MemoryError::ZeroLength);
-        }
-        // SAFETY: MaybeUninit<T> is valid writable byte storage. The value is
-        // constructed only after the fault-contained backend reports success.
-        let output =
-            unsafe { std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), len) };
-        self.try_read_bytes_into(address, output)?;
-        // SAFETY: exact initialization is guaranteed on Ok and T accepts every
-        // initialized bit pattern.
-        Ok(unsafe { value.assume_init() })
-    }
-
-    /// # Safety
-    ///
-    /// The caller must guarantee that replacing the destination bytes
-    /// preserves all foreign program invariants.
-    unsafe fn try_write_value<T: bytemuck::NoUninit>(
-        &self,
-        address: Address,
-        value: &T,
-    ) -> Result<(), MemoryError> {
-        let bytes = bytemuck::bytes_of(value);
-        if bytes.is_empty() {
-            return Err(MemoryError::ZeroLength);
-        }
-        // SAFETY: delegated to this method's caller.
-        unsafe { self.try_write_bytes_from(address, bytes) }
-    }
-}
-
-impl<M: FaultContainedMemoryAccess + ?Sized> FaultContainedMemoryAccessExt for M {}
 
 /// The production memory backend for the current process.
 #[derive(Clone, Copy, Debug, Default)]
@@ -626,6 +491,19 @@ impl<M: DirectMemoryAccess + ?Sized> DirectMemoryScope<'_, M> {
         unsafe { self.memory.read_bytes_into(address, output) }
     }
 
+    /// Copies a value under the contract established when this scope was made.
+    ///
+    /// Types with invalid bit patterns are rejected at compile time:
+    ///
+    /// ```compile_fail
+    /// use scan::memory::{Address, ProcessMemory};
+    ///
+    /// unsafe {
+    ///     ProcessMemory::new().with_scope(|scope| {
+    ///         let _: bool = scope.read_value(Address::new(1)).unwrap();
+    ///     })
+    /// }
+    /// ```
     pub fn read_value<T: bytemuck::AnyBitPattern>(
         &self,
         address: Address,
@@ -904,7 +782,7 @@ impl<T: ?Sized> DerefMut for ForeignMut<'_, T> {
 pub mod testing;
 
 pub mod read;
-pub use read::{DirectMemoryReadExt, FaultContainedMemoryReadExt, ReadError, ReadLimits};
+pub use read::{ReadError, ReadLimits};
 
 pub mod chain;
 pub use chain::{
@@ -919,11 +797,6 @@ pub use span::{EmptySpanPolicy, ForeignSpan, ForeignSpanError, ForeignVectorLayo
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
-
-#[cfg(all(target_os = "macos", feature = "fault-contained"))]
-pub use macos::FaultContainedProcessMemory;
-#[cfg(all(target_os = "windows", feature = "fault-contained"))]
-pub use windows::FaultContainedProcessMemory;
 
 #[cfg(test)]
 mod tests {

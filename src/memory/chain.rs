@@ -5,8 +5,8 @@ use std::mem::{align_of, size_of};
 use thiserror::Error;
 
 use super::{
-    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryAccessExt, DirectMemoryScope,
-    FaultContainedMemoryAccess, FaultContainedMemoryAccessExt, MemoryError, MemoryMap, ModuleId,
+    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, MemoryError, MemoryMap,
+    ModuleId,
 };
 
 /// Limits applied to one pointer-chain evaluation.
@@ -150,31 +150,6 @@ impl<'steps> PointerChain<'steps> {
         self.limits
     }
 
-    /// Evaluates using direct process-local reads.
-    ///
-    /// # Safety
-    ///
-    /// Every range read by the plan must satisfy the safety contract of
-    /// [`DirectMemoryAccess::read_bytes_into`] for the duration of the read.
-    pub unsafe fn evaluate_direct<M: DirectMemoryAccess + ?Sized>(
-        &self,
-        memory: &M,
-        start: Address,
-    ) -> Result<ChainValue, ChainError> {
-        // SAFETY: the caller accepts the direct backend's read contract.
-        unsafe {
-            self.evaluate_with(memory, start, |address, width| match width {
-                ReadWidth::U8 => memory.read_value::<u8>(address).map(u64::from),
-                ReadWidth::U16 => memory.read_value::<u16>(address).map(u64::from),
-                ReadWidth::U32 => memory.read_value::<u32>(address).map(u64::from),
-                ReadWidth::U64 => memory.read_value::<u64>(address),
-                ReadWidth::Usize => memory
-                    .read_value::<usize>(address)
-                    .map(|value| value as u64),
-            })
-        }
-    }
-
     /// Evaluates through a branded direct-memory scope.
     pub fn evaluate_scoped<M: DirectMemoryAccess + ?Sized>(
         &self,
@@ -187,23 +162,6 @@ impl<'steps> PointerChain<'steps> {
             ReadWidth::U32 => scope.read_value::<u32>(address).map(u64::from),
             ReadWidth::U64 => scope.read_value::<u64>(address),
             ReadWidth::Usize => scope.read_value::<usize>(address).map(|value| value as u64),
-        })
-    }
-
-    /// Evaluates through a backend that contains invalid-address faults.
-    pub fn evaluate_fault_contained<M: FaultContainedMemoryAccess + ?Sized>(
-        &self,
-        memory: &M,
-        start: Address,
-    ) -> Result<ChainValue, ChainError> {
-        self.evaluate_with(memory, start, |address, width| match width {
-            ReadWidth::U8 => memory.try_read_value::<u8>(address).map(u64::from),
-            ReadWidth::U16 => memory.try_read_value::<u16>(address).map(u64::from),
-            ReadWidth::U32 => memory.try_read_value::<u32>(address).map(u64::from),
-            ReadWidth::U64 => memory.try_read_value::<u64>(address),
-            ReadWidth::Usize => memory
-                .try_read_value::<usize>(address)
-                .map(|value| value as u64),
         })
     }
 
@@ -716,6 +674,29 @@ mod tests {
         }
     }
 
+    trait Evaluate {
+        fn evaluate<M: DirectMemoryAccess>(
+            &self,
+            memory: &M,
+            start: Address,
+        ) -> Result<ChainValue, ChainError>;
+    }
+
+    impl Evaluate for PointerChain<'_> {
+        fn evaluate<M: DirectMemoryAccess>(
+            &self,
+            memory: &M,
+            start: Address,
+        ) -> Result<ChainValue, ChainError> {
+            // SAFETY: test backends copy only from stable fixture storage.
+            unsafe {
+                super::super::with_direct_memory_scope(memory, |scope| {
+                    self.evaluate_scoped(scope, start)
+                })
+            }
+        }
+    }
+
     fn region<T: ?Sized>(value: &T) -> MemoryRegion {
         MemoryRegion {
             range: Address::new(value as *const T as *const () as usize)
@@ -778,10 +759,8 @@ mod tests {
             ChainStep::ReadU32,
             ChainStep::Assert(Assertion::UnsignedRange { min: 10, max: 20 }),
         ];
-        let result = unsafe {
-            PointerChain::new(&steps)
-                .evaluate_direct(&memory, Address::new(&scalar as *const u32 as usize))
-        };
+        let result = PointerChain::new(&steps)
+            .evaluate(&memory, Address::new(&scalar as *const u32 as usize));
         assert_eq!(result, Ok(ChainValue::Unsigned(17)));
     }
 
@@ -797,10 +776,8 @@ mod tests {
             max_regions: 1,
             max_read_bytes: 4,
         };
-        let result = unsafe {
-            PointerChain::with_limits(&steps, limits)
-                .evaluate_direct(&memory, Address::new(&scalar as *const u64 as usize))
-        };
+        let result = PointerChain::with_limits(&steps, limits)
+            .evaluate(&memory, Address::new(&scalar as *const u64 as usize));
         assert_eq!(
             result,
             Err(ChainError::ReadLimitExceeded {
@@ -818,10 +795,8 @@ mod tests {
             regions: vec![region(&scalar)],
         };
         let steps = [ChainStep::ReadU8, ChainStep::ReadU8];
-        let result = unsafe {
-            PointerChain::new(&steps)
-                .evaluate_direct(&memory, Address::new(&scalar as *const u8 as usize))
-        };
+        let result = PointerChain::new(&steps)
+            .evaluate(&memory, Address::new(&scalar as *const u8 as usize));
         assert!(matches!(
             result,
             Err(ChainError::TypeMismatch {
@@ -846,8 +821,8 @@ mod tests {
             )
             .unwrap();
         let dereference = [ChainStep::ReadPointer, ChainStep::ReadPointer];
-        let result = PointerChain::new(&dereference)
-            .evaluate_fault_contained(&unreadable_root, Address::new(0x8000));
+        let result =
+            PointerChain::new(&dereference).evaluate(&unreadable_root, Address::new(0x8000));
         assert!(matches!(
             result,
             Err(ChainError::Memory {
@@ -867,8 +842,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let result =
-            PointerChain::new(&dereference).evaluate_fault_contained(&null, Address::new(0x1000));
+        let result = PointerChain::new(&dereference).evaluate(&null, Address::new(0x1000));
         assert!(matches!(
             result,
             Err(ChainError::Memory {
@@ -898,8 +872,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let result = PointerChain::new(&dereference)
-            .evaluate_fault_contained(&unreadable, Address::new(0x1000));
+        let result = PointerChain::new(&dereference).evaluate(&unreadable, Address::new(0x1000));
         assert!(matches!(
             result,
             Err(ChainError::Memory {
@@ -920,8 +893,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        let result = PointerChain::new(&dereference)
-            .evaluate_fault_contained(&misaligned, Address::new(0x1000));
+        let result = PointerChain::new(&dereference).evaluate(&misaligned, Address::new(0x1000));
         assert!(matches!(
             result,
             Err(ChainError::Memory {
@@ -952,8 +924,7 @@ mod tests {
             )
             .unwrap();
         let read_u64 = [ChainStep::ReadPointer, ChainStep::ReadU64];
-        let result = PointerChain::new(&read_u64)
-            .evaluate_fault_contained(&undersized, Address::new(0x1000));
+        let result = PointerChain::new(&read_u64).evaluate(&undersized, Address::new(0x1000));
         assert!(matches!(
             result,
             Err(ChainError::Memory {
@@ -969,8 +940,7 @@ mod tests {
     fn signed_overflow_is_terminal_before_memory_access() {
         let memory = FakeMemory::new();
         let steps = [ChainStep::Add(1), ChainStep::ReadU8];
-        let result =
-            PointerChain::new(&steps).evaluate_fault_contained(&memory, Address::new(usize::MAX));
+        let result = PointerChain::new(&steps).evaluate(&memory, Address::new(usize::MAX));
         assert!(matches!(
             result,
             Err(ChainError::Memory {
@@ -1014,7 +984,7 @@ mod tests {
             .unwrap();
         let steps = [ChainStep::ReadPointer, ChainStep::ReadPointer];
         assert_eq!(
-            PointerChain::new(&steps).evaluate_fault_contained(&memory, Address::new(0x1000)),
+            PointerChain::new(&steps).evaluate(&memory, Address::new(0x1000)),
             Ok(ChainValue::Address(Address::new(0x3000)))
         );
         assert_eq!(read_count(&memory), 2);
@@ -1045,7 +1015,7 @@ mod tests {
         ] {
             let steps = [ChainStep::Assert(Assertion::Executable { len: 4, policy })];
             assert_eq!(
-                PointerChain::new(&steps).evaluate_fault_contained(&memory, Address::new(0x4000)),
+                PointerChain::new(&steps).evaluate(&memory, Address::new(0x4000)),
                 Ok(ChainValue::Address(Address::new(0x4000)))
             );
         }
@@ -1055,8 +1025,7 @@ mod tests {
             policy: ChainExecutablePolicy::Module(ModuleId(8)),
         })];
         assert!(matches!(
-            PointerChain::new(&wrong_module)
-                .evaluate_fault_contained(&memory, Address::new(0x4000)),
+            PointerChain::new(&wrong_module).evaluate(&memory, Address::new(0x4000)),
             Err(ChainError::ModuleMismatch { step: 0, .. })
         ));
 
@@ -1068,14 +1037,13 @@ mod tests {
             },
         })];
         assert!(matches!(
-            PointerChain::new(&outside_section)
-                .evaluate_fault_contained(&memory, Address::new(0x4008)),
+            PointerChain::new(&outside_section).evaluate(&memory, Address::new(0x4008)),
             Err(ChainError::ExecutableSectionMismatch { step: 0, .. })
         ));
 
         let module_check = [ChainStep::Assert(Assertion::InModule { module, len: 8 })];
         assert!(PointerChain::new(&module_check)
-            .evaluate_fault_contained(&memory, Address::new(0x4000))
+            .evaluate(&memory, Address::new(0x4000))
             .is_ok());
     }
 
@@ -1093,7 +1061,7 @@ mod tests {
             .unwrap();
         let steps = [ChainStep::ReadU8, ChainStep::ReadU8, ChainStep::ReadU8];
         assert!(matches!(
-            PointerChain::new(&steps).evaluate_fault_contained(&memory, Address::new(0x5000)),
+            PointerChain::new(&steps).evaluate(&memory, Address::new(0x5000)),
             Err(ChainError::TypeMismatch { step: 1, .. })
         ));
         assert_eq!(read_count(&memory), 1);
@@ -1132,8 +1100,7 @@ mod tests {
             ChainStep::ReadPointer,
         ];
         assert!(matches!(
-            PointerChain::new(&pointer_reads)
-                .evaluate_fault_contained(&scripted, Address::new(0x6000)),
+            PointerChain::new(&pointer_reads).evaluate(&scripted, Address::new(0x6000)),
             Err(ChainError::Memory {
                 step: 1,
                 source: MemoryError::InvalidValue {
