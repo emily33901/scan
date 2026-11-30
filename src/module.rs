@@ -97,7 +97,7 @@ impl LoadedModule {
     }
 
     fn require_section(&self, section: &Section) -> Result<(), ModuleError> {
-        if self.contains_range(section.range) && self.sections.contains(section) {
+        if self.sections.contains(section) {
             Ok(())
         } else {
             Err(ModuleError::SectionNotInModule {
@@ -119,6 +119,9 @@ pub struct ModuleCandidate {
 }
 
 /// Enumerates already-loaded images without acquiring loader references.
+///
+/// Implementations own the module limit: they return at most `max_modules`
+/// candidates, or [`ModuleError::CountLimit`] when more images are loaded.
 pub trait ModuleSnapshotSource {
     fn loaded_module_candidates(
         &self,
@@ -632,18 +635,11 @@ where
     S: ModuleSnapshotSource + ?Sized,
     R: FnMut(Address, &mut [u8]) -> Result<(), MemoryError>,
 {
-    let candidates = source.loaded_module_candidates(limits.max_modules)?;
-    if candidates.len() > limits.max_modules {
-        return Err(ModuleError::CountLimit {
-            kind: "module",
-            actual: candidates.len(),
-            limit: limits.max_modules,
-        });
-    }
-    let mut modules = Vec::with_capacity(candidates.len());
-    for candidate in candidates {
-        modules.push(parse_candidate(&candidate, limits, &mut read)?);
-    }
+    let modules = source
+        .loaded_module_candidates(limits.max_modules)?
+        .iter()
+        .map(|candidate| parse_candidate(candidate, limits, &mut read))
+        .collect::<Result<_, _>>()?;
     Ok(ModuleMap { modules })
 }
 
@@ -1019,11 +1015,6 @@ fn scan_section<R>(
 where
     R: FnMut(Address, &mut [u8]) -> Result<(), MemoryError>,
 {
-    if pattern.split_ascii_whitespace().next().is_none() {
-        return Err(ModuleError::Pattern {
-            message: "pattern is empty".into(),
-        });
-    }
     let pattern = parse_pattern(pattern, limits.max_pattern_bytes)?;
     let bytes = copy_section(section, limits, &mut read)?;
     let mut results = Vec::new();
@@ -1654,6 +1645,14 @@ mod tests {
                 actual: 5,
                 limit: 2,
             })
+        ));
+    }
+
+    #[test]
+    fn rejects_blank_pattern() {
+        assert!(matches!(
+            parse_pattern(" \t ", 16),
+            Err(ModuleError::Pattern { .. })
         ));
     }
 
