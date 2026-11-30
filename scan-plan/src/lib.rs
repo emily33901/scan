@@ -266,25 +266,51 @@ impl Step {
 }
 
 /// A versioned plan with an explicitly declared terminal value type.
-#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(deny_unknown_fields))]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Plan {
-    schema_version: u32,
+    schema_version: SchemaVersion,
     pub result: ValueKind,
     pub steps: Vec<Step>,
+}
+
+/// A plan's `schema_version` field: written as [`SCHEMA_VERSION`], and any
+/// other version is rejected on read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct SchemaVersion;
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for SchemaVersion {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u32(SCHEMA_VERSION)
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for SchemaVersion {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let version = <u32 as serde::Deserialize>::deserialize(deserializer)?;
+        if version != SCHEMA_VERSION {
+            return Err(serde::de::Error::custom(format_args!(
+                "unsupported schema version {version}; expected {SCHEMA_VERSION}"
+            )));
+        }
+        Ok(Self)
+    }
 }
 
 impl Plan {
     pub fn new(result: ValueKind, steps: Vec<Step>) -> Self {
         Self {
-            schema_version: SCHEMA_VERSION,
+            schema_version: SchemaVersion,
             result,
             steps,
         }
     }
 
     pub const fn schema_version(&self) -> u32 {
-        self.schema_version
+        SCHEMA_VERSION
     }
 
     pub fn evaluate<M: PlanMemory + ?Sized>(
@@ -295,31 +321,6 @@ impl Plan {
         limits: Limits,
     ) -> Result<Value, EvaluationError<M::Error>> {
         evaluate(self, memory, start, context, limits)
-    }
-}
-
-#[cfg(feature = "serde")]
-impl<'de> serde::Deserialize<'de> for Plan {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct WirePlan {
-            schema_version: u32,
-            result: ValueKind,
-            steps: Vec<Step>,
-        }
-
-        let wire = <WirePlan as serde::Deserialize>::deserialize(deserializer)?;
-        if wire.schema_version != SCHEMA_VERSION {
-            return Err(serde::de::Error::custom(format_args!(
-                "unsupported schema version {}; expected {SCHEMA_VERSION}",
-                wire.schema_version
-            )));
-        }
-        Ok(Self::new(wire.result, wire.steps))
     }
 }
 
@@ -1819,6 +1820,20 @@ steps = [
 
     #[cfg(feature = "serde")]
     #[test]
+    fn serialized_plans_lead_with_the_schema_version() {
+        let plan = Plan::new(ValueKind::Address, vec![Step::Add { offset: 1 }]);
+        assert_eq!(
+            serde_json::to_string(&plan).unwrap(),
+            r#"{"schema_version":2,"result":"address","steps":[{"add":{"offset":1}}]}"#
+        );
+        assert_eq!(
+            toml::to_string(&plan).unwrap(),
+            "schema_version = 2\nresult = \"address\"\n\n[[steps]]\n\n[steps.add]\noffset = 1\n"
+        );
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
     fn serde_is_versioned_snake_case_and_strict() {
         let json = r#"{
             "schema_version": 2,
@@ -1835,6 +1850,7 @@ steps = [
 
         for invalid in [
             json.replace("\"schema_version\": 2", "\"schema_version\": 1"),
+            json.replace("\"schema_version\": 2,", ""),
             json.replace(
                 "\"result\": \"address\"",
                 "\"result\": \"address\", \"extra\": true",
