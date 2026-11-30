@@ -1,12 +1,23 @@
 #![cfg(any(target_os = "windows", target_os = "macos"))]
 
-use scan::memory::{
-    Access, Address, DirectMemoryAccess, MemoryError, MemoryMap, ProcessMemory, DEFAULT_MAX_REGIONS,
-};
+use std::ffi::c_void;
+use std::ptr;
+
+use scan::memory::{Access, Address, MemoryError, MemoryMap, ProcessMemory};
+
+/// Page protections the tests apply.
+#[derive(Clone, Copy)]
+enum Protection {
+    ReadOnly,
+    NoAccess,
+    #[cfg(target_os = "windows")]
+    Guarded,
+}
 
 #[cfg(target_os = "windows")]
 mod platform {
     use std::ffi::c_void;
+    use std::io;
     use std::mem::MaybeUninit;
 
     use windows::Win32::System::Memory::{
@@ -15,213 +26,214 @@ mod platform {
     };
     use windows::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
-    use super::Address;
+    use super::Protection;
 
-    pub struct ScratchPages {
-        base: *mut c_void,
-        pub page_size: usize,
-        pages: usize,
+    pub fn page_size() -> usize {
+        let mut info = MaybeUninit::<SYSTEM_INFO>::uninit();
+        // SAFETY: `info` is correctly sized writable output storage.
+        unsafe { GetSystemInfo(info.as_mut_ptr()) };
+        // SAFETY: GetSystemInfo initializes the complete structure.
+        unsafe { info.assume_init() }.dwPageSize as usize
     }
 
-    impl ScratchPages {
-        pub fn new(pages: usize) -> Self {
-            let mut info = MaybeUninit::<SYSTEM_INFO>::uninit();
-            // SAFETY: `info` is correctly sized writable output storage.
-            unsafe { GetSystemInfo(info.as_mut_ptr()) };
-            // SAFETY: GetSystemInfo initializes the complete structure.
-            let page_size = unsafe { info.assume_init() }.dwPageSize as usize;
-            let len = page_size.checked_mul(pages).expect("scratch mapping size");
-            // SAFETY: requests a fresh private mapping with no address hint.
-            let base = unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
-            assert!(
-                !base.is_null(),
-                "VirtualAlloc failed: {}",
-                std::io::Error::last_os_error()
-            );
-            Self {
-                base,
-                page_size,
-                pages,
-            }
-        }
-
-        pub fn address(&self, offset: usize) -> Address {
-            assert!(offset < self.page_size * self.pages);
-            Address::new(self.base as usize + offset)
-        }
-
-        pub fn protect(&self, page: usize, protection: PAGE_PROTECTION_FLAGS) {
-            assert!(page < self.pages);
-            let address = (self.base as usize + page * self.page_size) as *const c_void;
-            let mut old = PAGE_PROTECTION_FLAGS::default();
-            // SAFETY: the requested page is contained by this live allocation.
-            unsafe { VirtualProtect(address, self.page_size, protection, &mut old) }
-                .expect("VirtualProtect failed");
-        }
-
-        pub fn make_read_only(&self, page: usize) {
-            self.protect(page, PAGE_READONLY);
-        }
-
-        pub fn make_inaccessible(&self, page: usize) {
-            self.protect(page, PAGE_NOACCESS);
-        }
-
-        pub fn make_guarded(&self, page: usize) {
-            self.protect(page, PAGE_READWRITE | PAGE_GUARD);
-        }
-
-        pub fn release(mut self) -> Address {
-            let address = Address::new(self.base as usize);
-            // SAFETY: this is the allocation base and MEM_RELEASE requires size zero.
-            unsafe { VirtualFree(self.base, 0, MEM_RELEASE) }.expect("VirtualFree failed");
-            self.base = std::ptr::null_mut();
-            address
-        }
+    /// Maps fresh private read-write pages, returning null on failure.
+    pub fn allocate(len: usize) -> *mut c_void {
+        // SAFETY: requests a fresh private mapping with no address hint.
+        unsafe { VirtualAlloc(None, len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }
     }
 
-    impl Drop for ScratchPages {
-        fn drop(&mut self) {
-            if !self.base.is_null() {
-                // SAFETY: this is the allocation base and is released exactly once.
-                let _ = unsafe { VirtualFree(self.base, 0, MEM_RELEASE) };
-            }
-        }
+    /// # Safety
+    ///
+    /// The range must lie within a live allocation from [`allocate`].
+    pub unsafe fn protect(
+        address: *mut c_void,
+        len: usize,
+        protection: Protection,
+    ) -> io::Result<()> {
+        let protection = match protection {
+            Protection::ReadOnly => PAGE_READONLY,
+            Protection::NoAccess => PAGE_NOACCESS,
+            Protection::Guarded => PAGE_READWRITE | PAGE_GUARD,
+        };
+        let mut old = PAGE_PROTECTION_FLAGS::default();
+        // SAFETY: delegated to the caller.
+        unsafe { VirtualProtect(address, len, protection, &mut old) }
+            .map_err(|_| io::Error::last_os_error())
+    }
+
+    /// # Safety
+    ///
+    /// `base` must be a live allocation from [`allocate`], released once.
+    pub unsafe fn free(base: *mut c_void, _len: usize) -> io::Result<()> {
+        // SAFETY: delegated to the caller; MEM_RELEASE requires size zero.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) }.map_err(|_| io::Error::last_os_error())
     }
 }
 
 #[cfg(target_os = "macos")]
 mod platform {
     use std::ffi::c_void;
+    use std::io;
 
-    use super::Address;
+    use super::Protection;
 
-    pub struct ScratchPages {
-        base: *mut c_void,
-        pub page_size: usize,
-        pages: usize,
+    pub fn page_size() -> usize {
+        // SAFETY: sysconf has no pointer arguments or memory side effects.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(page_size).expect("sysconf(_SC_PAGESIZE) failed")
     }
 
-    impl ScratchPages {
-        pub fn new(pages: usize) -> Self {
-            // SAFETY: sysconf has no pointer arguments or memory side effects.
-            let raw_page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-            assert!(raw_page_size > 0, "sysconf(_SC_PAGESIZE) failed");
-            let page_size = raw_page_size as usize;
-            let len = page_size.checked_mul(pages).expect("scratch mapping size");
-            // SAFETY: requests a fresh anonymous private mapping with no address hint.
-            let base = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    len,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_PRIVATE | libc::MAP_ANON,
-                    -1,
-                    0,
-                )
-            };
-            assert_ne!(
-                base,
-                libc::MAP_FAILED,
-                "mmap failed: {}",
-                std::io::Error::last_os_error()
-            );
-            Self {
-                base,
-                page_size,
-                pages,
-            }
-        }
-
-        pub fn address(&self, offset: usize) -> Address {
-            assert!(offset < self.page_size * self.pages);
-            Address::new(self.base as usize + offset)
-        }
-
-        fn protect(&self, page: usize, protection: libc::c_int) {
-            assert!(page < self.pages);
-            let address = (self.base as usize + page * self.page_size) as *mut c_void;
-            // SAFETY: the requested page is contained by this live allocation.
-            let result = unsafe { libc::mprotect(address, self.page_size, protection) };
-            assert_eq!(
-                result,
+    /// Maps fresh private read-write pages, returning null on failure.
+    pub fn allocate(len: usize) -> *mut c_void {
+        // SAFETY: requests a fresh anonymous private mapping with no address hint.
+        let base = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANON,
+                -1,
                 0,
-                "mprotect failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-
-        pub fn make_read_only(&self, page: usize) {
-            self.protect(page, libc::PROT_READ);
-        }
-
-        pub fn make_inaccessible(&self, page: usize) {
-            self.protect(page, libc::PROT_NONE);
-        }
-
-        pub fn release(mut self) -> Address {
-            let address = Address::new(self.base as usize);
-            // SAFETY: this exactly covers the live mapping.
-            let result = unsafe { libc::munmap(self.base, self.page_size * self.pages) };
-            assert_eq!(
-                result,
-                0,
-                "munmap failed: {}",
-                std::io::Error::last_os_error()
-            );
-            self.base = std::ptr::null_mut();
-            address
+            )
+        };
+        if base == libc::MAP_FAILED {
+            std::ptr::null_mut()
+        } else {
+            base
         }
     }
 
-    impl Drop for ScratchPages {
-        fn drop(&mut self) {
-            if !self.base.is_null() {
-                // SAFETY: this exactly covers the mapping and runs at most once.
-                let _ = unsafe { libc::munmap(self.base, self.page_size * self.pages) };
-            }
+    /// # Safety
+    ///
+    /// The range must lie within a live allocation from [`allocate`].
+    pub unsafe fn protect(
+        address: *mut c_void,
+        len: usize,
+        protection: Protection,
+    ) -> io::Result<()> {
+        let protection = match protection {
+            Protection::ReadOnly => libc::PROT_READ,
+            Protection::NoAccess => libc::PROT_NONE,
+        };
+        // SAFETY: delegated to the caller.
+        let result = unsafe { libc::mprotect(address, len, protection) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `base` must be a live allocation of `len` bytes from [`allocate`],
+    /// released once.
+    pub unsafe fn free(base: *mut c_void, len: usize) -> io::Result<()> {
+        // SAFETY: delegated to the caller.
+        let result = unsafe { libc::munmap(base, len) };
+        if result == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
         }
     }
 }
 
-use platform::ScratchPages;
+/// Fresh private read-write pages, released on drop.
+struct ScratchPages {
+    base: *mut c_void,
+    page_size: usize,
+    pages: usize,
+}
+
+impl ScratchPages {
+    fn new(pages: usize) -> Self {
+        let page_size = platform::page_size();
+        let len = page_size.checked_mul(pages).expect("scratch mapping size");
+        let base = platform::allocate(len);
+        assert!(
+            !base.is_null(),
+            "page allocation failed: {}",
+            std::io::Error::last_os_error()
+        );
+        Self {
+            base,
+            page_size,
+            pages,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.page_size * self.pages
+    }
+
+    fn address(&self, offset: usize) -> Address {
+        assert!(offset < self.len());
+        Address::new(self.base as usize + offset)
+    }
+
+    fn protect(&self, page: usize, protection: Protection) {
+        assert!(page < self.pages);
+        let address = self.base.wrapping_byte_add(page * self.page_size);
+        // SAFETY: the requested page is contained by this live allocation.
+        unsafe { platform::protect(address, self.page_size, protection) }
+            .expect("page protection failed");
+    }
+
+    /// Unmaps the pages and returns their former base address.
+    fn release(mut self) -> Address {
+        let base = std::mem::replace(&mut self.base, ptr::null_mut());
+        // SAFETY: `base` is this live allocation, and clearing the field keeps
+        // drop from releasing it again.
+        unsafe { platform::free(base, self.len()) }.expect("page release failed");
+        Address::new(base as usize)
+    }
+}
+
+impl Drop for ScratchPages {
+    fn drop(&mut self) {
+        if !self.base.is_null() {
+            // SAFETY: this is the live allocation, released at most once.
+            let _ = unsafe { platform::free(self.base, self.len()) };
+        }
+    }
+}
 
 #[test]
-fn stable_readable_writable_page_supports_checked_copies() {
+fn stable_readable_writable_page_supports_scoped_copies() {
     let pages = ScratchPages::new(1);
     let address = pages.address(0);
     let memory = ProcessMemory::new();
     let value = 0x1122_3344_5566_7788_u64;
 
     // SAFETY: the scratch allocation remains live, writable, and exclusively
-    // controlled by this test for both exact copies.
-    unsafe { memory.write_bytes_from(address, &value.to_ne_bytes()) }.unwrap();
-    let mut copied = [0_u8; size_of::<u64>()];
-    // SAFETY: the initialized scratch bytes remain live and readable.
-    unsafe { memory.read_bytes_into(address, &mut copied) }.unwrap();
+    // controlled by this test for both copies.
+    let copied = unsafe {
+        memory.with_scope(|scope| {
+            scope.write_bytes_from(address, &value.to_ne_bytes())?;
+            scope.read_value::<u64>(address)
+        })
+    };
 
-    assert_eq!(u64::from_ne_bytes(copied), value);
+    assert_eq!(copied, Ok(value));
     let region = memory.region_containing(address).unwrap();
     assert!(region.access.contains(Access::READ | Access::WRITE));
 }
 
 #[test]
-fn read_only_page_rejects_write_permission() {
+fn read_only_page_rejects_scoped_writes_before_copying() {
     let pages = ScratchPages::new(1);
-    pages.make_read_only(0);
+    pages.protect(0, Protection::ReadOnly);
     let address = pages.address(0);
-    let region = ProcessMemory::new().region_containing(address).unwrap();
+    let memory = ProcessMemory::new();
+    let region = memory.region_containing(address).unwrap();
 
     assert!(region.access.contains(Access::READ));
     assert!(!region.access.contains(Access::WRITE));
-    assert!(matches!(
-        ProcessMemory::new().check_range(
-            address.checked_range(1).unwrap(),
-            Access::WRITE,
-            DEFAULT_MAX_REGIONS,
-        ),
-        Err(MemoryError::PermissionDenied { .. })
-    ));
+    // SAFETY: the scratch page stays live and unchanged; the write must be
+    // rejected by preflight rather than fault.
+    let written = unsafe { memory.with_scope(|scope| scope.write_bytes_from(address, &[1])) };
+    assert!(matches!(written, Err(MemoryError::PermissionDenied { .. })));
 }
 
 #[inline(never)]
@@ -237,21 +249,20 @@ fn executable_image_reports_execute_permission() {
 }
 
 #[test]
-fn inaccessible_page_and_cross_boundary_range_are_rejected() {
+fn inaccessible_page_rejects_cross_boundary_scoped_reads() {
     let pages = ScratchPages::new(2);
-    pages.make_inaccessible(1);
+    pages.protect(1, Protection::NoAccess);
     let inaccessible = pages.address(pages.page_size);
     let crossing = pages.address(pages.page_size - 1);
     let memory = ProcessMemory::new();
 
     let inaccessible_region = memory.region_containing(inaccessible).unwrap();
     assert!(inaccessible_region.access.is_empty());
+    // SAFETY: both scratch pages stay live and unchanged; the read must be
+    // rejected by preflight rather than fault.
+    let read = unsafe { memory.with_scope(|scope| scope.read_value::<u16>(crossing)) };
     assert!(matches!(
-        memory.check_range(
-            crossing.checked_range(2).unwrap(),
-            Access::READ,
-            DEFAULT_MAX_REGIONS,
-        ),
+        read,
         Err(MemoryError::PermissionDenied { address, .. }) if address == inaccessible
     ));
 }
@@ -296,19 +307,16 @@ fn released_page_is_reported_unmapped() {
 
 #[cfg(target_os = "windows")]
 #[test]
-fn guarded_page_reports_no_access_without_touching_it() {
+fn guarded_page_rejects_scoped_reads_without_touching_it() {
     let pages = ScratchPages::new(1);
-    pages.make_guarded(0);
+    pages.protect(0, Protection::Guarded);
     let address = pages.address(0);
-    let region = ProcessMemory::new().region_containing(address).unwrap();
+    let memory = ProcessMemory::new();
+    let region = memory.region_containing(address).unwrap();
 
     assert!(region.access.is_empty());
-    assert!(matches!(
-        ProcessMemory::new().check_range(
-            address.checked_range(1).unwrap(),
-            Access::READ,
-            DEFAULT_MAX_REGIONS,
-        ),
-        Err(MemoryError::PermissionDenied { .. })
-    ));
+    // SAFETY: the scratch page stays live; the read must be rejected by
+    // preflight, since touching a guard page would raise an exception.
+    let read = unsafe { memory.with_scope(|scope| scope.read_value::<u8>(address)) };
+    assert!(matches!(read, Err(MemoryError::PermissionDenied { .. })));
 }
