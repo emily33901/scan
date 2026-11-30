@@ -2,21 +2,14 @@
 
 use super::{
     Access, Address, AddressRange, DirectMemoryAccess, MemoryError, MemoryMap, MemoryRegion,
-    ModuleId, RegionKind, DEFAULT_MAX_REGIONS,
+    ModuleId, PlatformOperation, RegionKind, RegionWalk, DEFAULT_MAX_REGIONS,
 };
 use parking_lot::Mutex;
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum FakeOperation {
-    Query,
-    Read,
-    Write,
-}
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AccessLogEntry {
-    pub operation: FakeOperation,
+    pub operation: PlatformOperation,
     /// One-based ordinal among operations of this kind.
     pub ordinal: usize,
     pub address: Address,
@@ -31,13 +24,13 @@ struct Region {
 }
 #[derive(Clone, Debug)]
 struct Failure {
-    operation: FakeOperation,
+    operation: PlatformOperation,
     ordinal: usize,
     error: MemoryError,
 }
 #[derive(Clone, Copy, Debug)]
 struct Partial {
-    operation: FakeOperation,
+    operation: PlatformOperation,
     ordinal: usize,
     bytes: usize,
 }
@@ -47,21 +40,15 @@ struct State {
     failures: Vec<Failure>,
     partials: Vec<Partial>,
     log: Vec<AccessLogEntry>,
-    counts: [usize; 3],
 }
 
 impl State {
-    fn index(op: FakeOperation) -> usize {
-        match op {
-            FakeOperation::Query => 0,
-            FakeOperation::Read => 1,
-            FakeOperation::Write => 2,
-        }
-    }
-    fn begin(&mut self, operation: FakeOperation, address: Address, len: usize) -> usize {
-        let index = Self::index(operation);
-        self.counts[index] += 1;
-        let ordinal = self.counts[index];
+    fn begin(&mut self, operation: PlatformOperation, address: Address, len: usize) -> usize {
+        let ordinal = 1 + self
+            .log
+            .iter()
+            .filter(|entry| entry.operation == operation)
+            .count();
         self.log.push(AccessLogEntry {
             operation,
             ordinal,
@@ -70,35 +57,23 @@ impl State {
         });
         ordinal
     }
-    fn region(&self, address: Address) -> Option<&Region> {
-        self.regions.iter().find(|r| r.metadata.contains(address))
+    fn region(&self, address: Address) -> Result<&Region, MemoryError> {
+        self.regions
+            .iter()
+            .find(|r| r.metadata.contains(address))
+            .ok_or(MemoryError::Unmapped { address })
     }
+    /// Rejects a transfer a real mapping would fault on, without logging.
     fn check(&self, range: AddressRange, required: Access) -> Result<(), MemoryError> {
-        let mut cursor = range.start();
-        for _ in 0..DEFAULT_MAX_REGIONS {
-            let region = self
-                .region(cursor)
-                .ok_or(MemoryError::Unmapped { address: cursor })?;
-            if !region.metadata.access.contains(required) {
-                return Err(MemoryError::PermissionDenied {
-                    address: cursor,
-                    required,
-                    actual: region.metadata.access,
-                });
-            }
-            if region.metadata.range.end() >= range.end() {
-                return Ok(());
-            }
-            cursor = region.metadata.range.end();
-        }
-        Err(MemoryError::RegionLimitExceeded {
-            limit: DEFAULT_MAX_REGIONS,
+        RegionWalk::new(range, required, DEFAULT_MAX_REGIONS, |address| {
+            self.region(address).map(|region| region.metadata)
         })
+        .try_for_each(|chunk| chunk.map(drop))
     }
     fn copy_out(&self, address: Address, output: &mut [u8]) {
         let (mut cursor, mut done) = (address, 0);
         while done < output.len() {
-            let region = self.region(cursor).expect("preflighted range");
+            let region = self.region(cursor).expect("checked range");
             let offset = cursor.get() - region.metadata.range.start().get();
             let count = (region.bytes.len() - offset).min(output.len() - done);
             output[done..done + count].copy_from_slice(&region.bytes[offset..offset + count]);
@@ -109,12 +84,11 @@ impl State {
     fn copy_in(&mut self, address: Address, bytes: &[u8]) {
         let (mut cursor, mut done) = (address, 0);
         while done < bytes.len() {
-            let index = self
+            let region = self
                 .regions
-                .iter()
-                .position(|r| r.metadata.contains(cursor))
-                .expect("preflighted range");
-            let region = &mut self.regions[index];
+                .iter_mut()
+                .find(|r| r.metadata.contains(cursor))
+                .expect("checked range");
             let offset = cursor.get() - region.metadata.range.start().get();
             let count = (region.bytes.len() - offset).min(bytes.len() - done);
             region.bytes[offset..offset + count].copy_from_slice(&bytes[done..done + count]);
@@ -122,13 +96,13 @@ impl State {
             cursor = Address::new(cursor.get() + count);
         }
     }
-    fn failure(&self, op: FakeOperation, n: usize) -> Option<MemoryError> {
+    fn failure(&self, op: PlatformOperation, n: usize) -> Option<MemoryError> {
         self.failures
             .iter()
             .find(|x| x.operation == op && x.ordinal == n)
             .map(|x| x.error.clone())
     }
-    fn partial(&self, op: FakeOperation, n: usize) -> Option<usize> {
+    fn partial(&self, op: PlatformOperation, n: usize) -> Option<usize> {
         self.partials
             .iter()
             .find(|x| x.operation == op && x.ordinal == n)
@@ -138,6 +112,12 @@ impl State {
 
 /// Owned synthetic memory. Clones share storage, scripts, counters and logs.
 /// Synthetic addresses are never converted to host pointers.
+///
+/// Every [`MemoryMap::region_containing`] call, including those made by a
+/// scope's preflight, is logged and can be scripted as a
+/// [`PlatformOperation::Query`]. Transfers are also checked against the
+/// mappings, without logging, so direct backend calls on bad ranges fail
+/// rather than panic.
 #[derive(Clone, Debug, Default)]
 pub struct FakeMemory {
     state: Arc<Mutex<State>>,
@@ -195,9 +175,21 @@ impl FakeMemory {
             bytes,
         )
     }
+    /// Changes the access of the mapping containing `address`, as a
+    /// protection change in the host would.
+    pub fn set_access(&self, address: Address, access: Access) -> Result<(), MemoryError> {
+        let mut state = self.state.lock();
+        let region = state
+            .regions
+            .iter_mut()
+            .find(|region| region.metadata.contains(address))
+            .ok_or(MemoryError::Unmapped { address })?;
+        region.metadata.access = access;
+        Ok(())
+    }
     pub fn fail_on(
         &self,
-        operation: FakeOperation,
+        operation: PlatformOperation,
         ordinal: usize,
         error: MemoryError,
     ) -> Result<(), MemoryError> {
@@ -211,12 +203,12 @@ impl FakeMemory {
     }
     pub fn partial_on(
         &self,
-        operation: FakeOperation,
+        operation: PlatformOperation,
         ordinal: usize,
         bytes: usize,
     ) -> Result<(), MemoryError> {
         valid_ordinal(ordinal)?;
-        if operation == FakeOperation::Query {
+        if operation == PlatformOperation::Query {
             return Err(MemoryError::InvalidValue {
                 context: "partial query operation",
             });
@@ -243,11 +235,11 @@ impl FakeMemory {
         let range = address.checked_range(output.len())?;
         let mut state = self.state.lock();
         state.check(range, Access::READ)?;
-        let n = state.begin(FakeOperation::Read, address, output.len());
-        if let Some(error) = state.failure(FakeOperation::Read, n) {
+        let n = state.begin(PlatformOperation::Read, address, output.len());
+        if let Some(error) = state.failure(PlatformOperation::Read, n) {
             return Err(error);
         }
-        let Some(actual) = state.partial(FakeOperation::Read, n) else {
+        let Some(actual) = state.partial(PlatformOperation::Read, n) else {
             state.copy_out(address, output);
             return Ok(());
         };
@@ -266,11 +258,11 @@ impl FakeMemory {
         let range = address.checked_range(bytes.len())?;
         let mut state = self.state.lock();
         state.check(range, Access::WRITE)?;
-        let n = state.begin(FakeOperation::Write, address, bytes.len());
-        if let Some(error) = state.failure(FakeOperation::Write, n) {
+        let n = state.begin(PlatformOperation::Write, address, bytes.len());
+        if let Some(error) = state.failure(PlatformOperation::Write, n) {
             return Err(error);
         }
-        let Some(actual) = state.partial(FakeOperation::Write, n) else {
+        let Some(actual) = state.partial(PlatformOperation::Write, n) else {
             state.copy_in(address, bytes);
             return Ok(());
         };
@@ -300,13 +292,10 @@ fn valid_ordinal(ordinal: usize) -> Result<(), MemoryError> {
 impl MemoryMap for FakeMemory {
     fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError> {
         let mut state = self.state.lock();
-        let n = state.begin(FakeOperation::Query, address, 1);
-        let region = state
-            .region(address)
-            .map(|r| r.metadata)
-            .ok_or(MemoryError::Unmapped { address })?;
+        let n = state.begin(PlatformOperation::Query, address, 1);
+        let region = state.region(address)?.metadata;
         state
-            .failure(FakeOperation::Query, n)
+            .failure(PlatformOperation::Query, n)
             .map_or(Ok(region), Err)
     }
 }
@@ -380,7 +369,7 @@ mod tests {
         assert_eq!(&out[..3], &[9, 8, 7]);
     }
     #[test]
-    fn preflight_precedes_scripts_and_copy() {
+    fn transfers_are_checked_before_scripts_and_copy() {
         let m = FakeMemory::new();
         m.map(
             Address::new(10),
@@ -391,7 +380,7 @@ mod tests {
         )
         .unwrap();
         m.fail_on(
-            FakeOperation::Read,
+            PlatformOperation::Read,
             1,
             MemoryError::InvalidValue {
                 context: "injected",
@@ -411,8 +400,8 @@ mod tests {
     #[test]
     fn partial_read_and_write_copy_only_prefix() {
         let m = fixture();
-        m.partial_on(FakeOperation::Read, 1, 2).unwrap();
-        m.partial_on(FakeOperation::Write, 1, 1).unwrap();
+        m.partial_on(PlatformOperation::Read, 1, 2).unwrap();
+        m.partial_on(PlatformOperation::Write, 1, 1).unwrap();
         let mut out = [0xaa; 4];
         assert_eq!(
             m.read(Address::new(0x1001), &mut out),
@@ -435,7 +424,7 @@ mod tests {
     fn selected_failures_logs_and_ordinals_are_deterministic() {
         let m = fixture();
         m.fail_on(
-            FakeOperation::Read,
+            PlatformOperation::Read,
             2,
             MemoryError::InvalidValue { context: "script" },
         )
@@ -446,13 +435,21 @@ mod tests {
             m.read(Address::new(0x1000), &mut b),
             Err(MemoryError::InvalidValue { context: "script" })
         );
+        m.write(Address::new(0x1000), &b).unwrap();
         assert_eq!(
-            m.access_log().iter().map(|x| x.ordinal).collect::<Vec<_>>(),
-            [1, 2]
+            m.access_log()
+                .iter()
+                .map(|x| (x.operation, x.ordinal))
+                .collect::<Vec<_>>(),
+            [
+                (PlatformOperation::Read, 1),
+                (PlatformOperation::Read, 2),
+                (PlatformOperation::Write, 1)
+            ]
         );
 
         m.fail_on(
-            FakeOperation::Query,
+            PlatformOperation::Query,
             1,
             MemoryError::InvalidValue {
                 context: "query script",
@@ -463,6 +460,21 @@ mod tests {
             m.region_containing(Address::new(0x1000)),
             Err(MemoryError::InvalidValue {
                 context: "query script"
+            })
+        );
+    }
+    #[test]
+    fn set_access_changes_later_checks() {
+        let m = fixture();
+        m.set_access(Address::new(0x1004), Access::READ).unwrap();
+        assert!(matches!(
+            m.write(Address::new(0x1002), &[0, 0]),
+            Err(MemoryError::PermissionDenied { address, .. }) if address == Address::new(0x1003)
+        ));
+        assert_eq!(
+            m.set_access(Address::new(0x2000), Access::READ),
+            Err(MemoryError::Unmapped {
+                address: Address::new(0x2000)
             })
         );
     }
@@ -490,11 +502,11 @@ mod tests {
             Err(MemoryError::ZeroLength)
         ));
         assert!(matches!(
-            m.partial_on(FakeOperation::Query, 1, 0),
+            m.partial_on(PlatformOperation::Query, 1, 0),
             Err(MemoryError::InvalidValue { .. })
         ));
         assert!(matches!(
-            m.fail_on(FakeOperation::Read, 0, MemoryError::ZeroLength),
+            m.fail_on(PlatformOperation::Read, 0, MemoryError::ZeroLength),
             Err(MemoryError::InvalidValue { .. })
         ));
     }
@@ -509,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn transfer_preflight_observes_the_default_region_limit() {
+    fn transfer_check_observes_the_default_region_limit() {
         let m = FakeMemory::new();
         for offset in 0..=DEFAULT_MAX_REGIONS {
             m.map(

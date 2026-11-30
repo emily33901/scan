@@ -1,10 +1,10 @@
-//! Bounded copied reads built on the process-memory backends.
+//! Bounded copied reads into owned storage.
 
 use std::collections::TryReserveError;
 
 use thiserror::Error;
 
-use super::{Access, Address, DirectMemoryAccess, DirectMemoryScope, MemoryError, MemoryMap};
+use super::{Access, Address, DirectMemoryAccess, DirectMemoryScope, MemoryError, RegionWalk};
 
 /// Caller-controlled bounds for an allocating memory read.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -22,6 +22,25 @@ impl ReadLimits {
             max_regions,
         }
     }
+
+    /// Reserves an empty buffer able to hold `len` bytes.
+    fn reserve(self, len: usize) -> Result<Vec<u8>, ReadError> {
+        if len > self.max_allocation {
+            return Err(MemoryError::LengthExceeded {
+                requested: len,
+                limit: self.max_allocation,
+            }
+            .into());
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|source| ReadError::Allocation {
+                requested: len,
+                source,
+            })?;
+        Ok(bytes)
+    }
 }
 
 /// Failure from a bounded read which may allocate owned storage.
@@ -38,135 +57,6 @@ pub enum ReadError {
     },
 }
 
-fn validate_allocation(requested: usize, limits: ReadLimits) -> Result<(), MemoryError> {
-    if requested == 0 {
-        return Err(MemoryError::ZeroLength);
-    }
-    if requested > limits.max_allocation {
-        return Err(MemoryError::LengthExceeded {
-            requested,
-            limit: limits.max_allocation,
-        });
-    }
-    if limits.max_regions == 0 {
-        return Err(MemoryError::RegionLimitExceeded { limit: 0 });
-    }
-    Ok(())
-}
-
-fn allocate_zeroed(len: usize) -> Result<Vec<u8>, ReadError> {
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|source| ReadError::Allocation {
-            requested: len,
-            source,
-        })?;
-    bytes.resize(len, 0);
-    Ok(bytes)
-}
-
-fn read_owned(
-    map: &(impl MemoryMap + ?Sized),
-    address: Address,
-    len: usize,
-    limits: ReadLimits,
-    mut copy: impl FnMut(Address, &mut [u8]) -> Result<(), MemoryError>,
-) -> Result<Vec<u8>, ReadError> {
-    validate_allocation(len, limits)?;
-    let range = address.checked_range(len)?;
-    map.check_range(range, Access::READ, limits.max_regions)?;
-    let mut bytes = allocate_zeroed(len)?;
-    copy(address, &mut bytes)?;
-    Ok(bytes)
-}
-
-fn read_c_string(
-    map: &(impl MemoryMap + ?Sized),
-    address: Address,
-    max_len: usize,
-    limits: ReadLimits,
-    mut copy: impl FnMut(Address, &mut [u8]) -> Result<(), MemoryError>,
-) -> Result<Vec<u8>, ReadError> {
-    validate_allocation(max_len, limits)?;
-    address.checked_range(max_len)?;
-
-    let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(max_len)
-        .map_err(|source| ReadError::Allocation {
-            requested: max_len,
-            source,
-        })?;
-
-    let mut cursor = address;
-    let mut remaining = max_len;
-    for _ in 0..limits.max_regions {
-        let region = map.region_containing(cursor)?;
-        if !region.contains(cursor) || region.range.end() <= cursor {
-            return Err(MemoryError::NonProgressingRegion { address: cursor }.into());
-        }
-        if !region.access.contains(Access::READ) {
-            return Err(MemoryError::PermissionDenied {
-                address: cursor,
-                required: Access::READ,
-                actual: region.access,
-            }
-            .into());
-        }
-
-        let available = region.range.end().get() - cursor.get();
-        let chunk_len = available.min(remaining);
-        let old_len = bytes.len();
-        bytes.resize(old_len + chunk_len, 0);
-        copy(cursor, &mut bytes[old_len..])?;
-
-        if let Some(index) = bytes[old_len..].iter().position(|byte| *byte == 0) {
-            bytes.truncate(old_len + index);
-            return Ok(bytes);
-        }
-
-        remaining -= chunk_len;
-        if remaining == 0 {
-            return Err(MemoryError::UnterminatedString { max_len }.into());
-        }
-        cursor = region.range.end();
-    }
-
-    Err(MemoryError::RegionLimitExceeded {
-        limit: limits.max_regions,
-    }
-    .into())
-}
-
-macro_rules! direct_native_reads {
-    ($(($name:ident, $ty:ty)),+ $(,)?) => {
-        impl<M: DirectMemoryAccess + ?Sized> DirectMemoryScope<'_, M> {
-            $(
-                #[doc = concat!("Copies a native-endian `", stringify!($ty), "` value.")]
-                pub fn $name(&self, address: Address) -> Result<$ty, MemoryError> {
-                    self.read_value::<$ty>(address)
-                }
-            )+
-        }
-    };
-}
-
-direct_native_reads!(
-    (read_u8, u8),
-    (read_u16, u16),
-    (read_u32, u32),
-    (read_u64, u64),
-    (read_u128, u128),
-    (read_usize, usize),
-    (read_i8, i8),
-    (read_i16, i16),
-    (read_i32, i32),
-    (read_i64, i64),
-    (read_i128, i128),
-    (read_isize, isize),
-);
-
 impl<M: DirectMemoryAccess + ?Sized> DirectMemoryScope<'_, M> {
     /// Copies a bounded range into owned storage.
     pub fn read_owned_bytes(
@@ -175,159 +65,101 @@ impl<M: DirectMemoryAccess + ?Sized> DirectMemoryScope<'_, M> {
         len: usize,
         limits: ReadLimits,
     ) -> Result<Vec<u8>, ReadError> {
-        read_owned(self.memory(), address, len, limits, |cursor, output| {
-            self.read_bytes_into(cursor, output)
-        })
-    }
-
-    /// Copies a native-width pointer value without dereferencing it.
-    pub fn read_address(&self, address: Address) -> Result<Address, MemoryError> {
-        self.read_usize(address).map(Address::new)
+        let mut bytes = limits.reserve(len)?;
+        bytes.resize(len, 0);
+        self.read_bytes_within(address, &mut bytes, limits.max_regions)?;
+        Ok(bytes)
     }
 
     /// Copies a bounded, NUL-terminated byte string, excluding the NUL.
+    ///
+    /// The string may end before `max_len` and before the mapping that would
+    /// cover all of it, so each mapping is checked and copied in turn.
     pub fn read_c_string_bytes(
         &self,
         address: Address,
         max_len: usize,
         limits: ReadLimits,
     ) -> Result<Vec<u8>, ReadError> {
-        read_c_string(self.memory(), address, max_len, limits, |cursor, output| {
-            self.read_bytes_into(cursor, output)
-        })
+        let mut bytes = limits.reserve(max_len)?;
+        let range = address.checked_range(max_len)?;
+        let chunks = RegionWalk::new(range, Access::READ, limits.max_regions, |address| {
+            self.memory().region_containing(address)
+        });
+
+        for chunk in chunks {
+            let chunk = chunk?;
+            let start = bytes.len();
+            bytes.resize(start + chunk.len(), 0);
+            self.copy_checked(chunk, &mut bytes[start..])?;
+
+            if let Some(nul) = bytes[start..].iter().position(|&byte| byte == 0) {
+                bytes.truncate(start + nul);
+                return Ok(bytes);
+            }
+        }
+
+        Err(MemoryError::UnterminatedString { max_len }.into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::testing::{FakeMemory, FakeOperation};
-    use crate::memory::{with_direct_memory_scope, AddressRange, MemoryRegion, RegionKind};
+    use crate::memory::testing::FakeMemory;
+    use crate::memory::{with_direct_memory_scope, PlatformOperation, RegionKind};
 
-    fn scoped<M: DirectMemoryAccess, R>(
-        memory: &M,
-        operation: impl FnOnce(&DirectMemoryScope<'_, M>) -> R,
+    const BASE: Address = Address::new(0x1000);
+    const LIMITS: ReadLimits = ReadLimits::new(64, 4);
+
+    fn scoped<R>(
+        memory: &FakeMemory,
+        operation: impl FnOnce(&DirectMemoryScope<'_, FakeMemory>) -> R,
     ) -> R {
-        // SAFETY: test backends copy only from owned, stable storage.
+        // SAFETY: FakeMemory copies only from its own synthetic storage.
         unsafe { with_direct_memory_scope(memory, |scope| operation(scope)) }
     }
 
-    struct SegmentedMemory {
-        bytes: Vec<u8>,
-        split: usize,
-    }
-
-    impl SegmentedMemory {
-        fn new(bytes: &[u8], split: usize) -> Self {
-            Self {
-                bytes: bytes.to_vec(),
-                split,
-            }
-        }
-    }
-
-    impl MemoryMap for SegmentedMemory {
-        fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError> {
-            let index = address.get();
-            if index >= self.bytes.len() {
-                return Err(MemoryError::Unmapped { address });
-            }
-            let (start, end) = if index < self.split {
-                (0, self.split)
-            } else {
-                (self.split, self.bytes.len())
-            };
-            Ok(MemoryRegion {
-                range: AddressRange::new(Address::new(start), end - start)?,
-                access: Access::READ | Access::WRITE,
-                kind: RegionKind::Private,
-                module: None,
-            })
-        }
-    }
-
-    impl DirectMemoryAccess for SegmentedMemory {
-        unsafe fn read_bytes_into(
-            &self,
-            address: Address,
-            output: &mut [u8],
-        ) -> Result<(), MemoryError> {
-            let end = address.checked_add(output.len())?.get();
-            let source = self
-                .bytes
-                .get(address.get()..end)
-                .ok_or(MemoryError::PartialRead {
-                    expected: output.len(),
-                    actual: self.bytes.len().saturating_sub(address.get()),
-                })?;
-            output.copy_from_slice(source);
-            Ok(())
-        }
-
-        unsafe fn write_bytes_from(
-            &self,
-            _address: Address,
-            _bytes: &[u8],
-        ) -> Result<(), MemoryError> {
-            unreachable!("read tests do not write")
-        }
-    }
-
-    const LIMITS: ReadLimits = ReadLimits::new(64, 4);
-
-    fn fake_fixture() -> (FakeMemory, Address, Address, Address) {
-        let base = Address::new(0x1000);
-        let scalar = 0x1122_3344_u32;
-        let mut bytes = vec![0xff];
-        bytes.extend_from_slice(&scalar.to_ne_bytes());
-        let address_offset = bytes.len();
-        bytes.extend_from_slice(&0usize.to_ne_bytes());
-        let string_offset = bytes.len();
-        bytes.extend_from_slice(b"hello\0");
-
+    /// Maps `bytes` at `BASE` as two readable regions split at `split`.
+    fn segmented(bytes: &[u8], split: usize) -> FakeMemory {
         let memory = FakeMemory::new();
+        let (head, tail) = bytes.split_at(split);
+        let tail_start = BASE.checked_add(split).unwrap();
+        for (start, part) in [(BASE, head), (tail_start, tail)] {
+            if !part.is_empty() {
+                memory
+                    .map(start, part, Access::READ, RegionKind::Private, None)
+                    .unwrap();
+            }
+        }
         memory
-            .map(
-                base,
-                bytes[..3].to_vec(),
-                Access::READ,
-                RegionKind::Private,
-                None,
-            )
-            .unwrap();
-        memory
-            .map(
-                base.checked_add(3).unwrap(),
-                bytes[3..].to_vec(),
-                Access::READ,
-                RegionKind::Mapped,
-                None,
-            )
-            .unwrap();
+    }
 
-        (
-            memory,
-            base.checked_add(1).unwrap(),
-            base.checked_add(address_offset).unwrap(),
-            base.checked_add(string_offset).unwrap(),
-        )
+    fn at(offset: usize) -> Address {
+        BASE.checked_add(offset).unwrap()
     }
 
     #[test]
-    fn fake_memory_conforms_through_scoped_reads() {
-        let (memory, scalar_address, pointer_address, string_address) = fake_fixture();
+    fn reads_unaligned_values_across_mappings() {
+        let mut bytes = vec![0xff];
+        bytes.extend_from_slice(&0x1122_3344_u32.to_ne_bytes());
+        bytes.extend_from_slice(&0usize.to_ne_bytes());
+        bytes.extend_from_slice(b"hello\0");
+        let memory = segmented(&bytes, 3);
+
         scoped(&memory, |scope| {
-            assert_eq!(scope.read_u32(scalar_address).unwrap(), 0x1122_3344);
-            assert_eq!(scope.read_address(pointer_address).unwrap(), Address::NULL);
+            assert_eq!(scope.read_value::<u32>(at(1)).unwrap(), 0x1122_3344);
+            assert_eq!(scope.read_address(at(5)).unwrap(), Address::NULL);
             assert_eq!(
                 scope
-                    .read_owned_bytes(scalar_address, 4, ReadLimits::new(4, 2))
+                    .read_owned_bytes(at(1), 4, ReadLimits::new(4, 2))
                     .unwrap(),
                 0x1122_3344_u32.to_ne_bytes()
             );
+            let string = at(5 + size_of::<usize>());
             assert_eq!(
                 scope
-                    .read_c_string_bytes(string_address, 6, ReadLimits::new(6, 1))
+                    .read_c_string_bytes(string, 6, ReadLimits::new(6, 1))
                     .unwrap(),
                 b"hello"
             );
@@ -335,23 +167,28 @@ mod tests {
     }
 
     #[test]
-    fn fake_memory_reports_partial_bounded_string_copy() {
-        let address = Address::new(0x2000);
-        let memory = FakeMemory::new();
-        memory
-            .map(
-                address,
-                b"abc\0".to_vec(),
-                Access::READ,
-                RegionKind::Private,
-                None,
-            )
-            .unwrap();
-        memory.partial_on(FakeOperation::Read, 1, 2).unwrap();
+    fn owned_reads_honor_the_region_limit() {
+        let memory = segmented(b"abcdef", 3);
+        assert!(matches!(
+            scoped(&memory, |scope| scope.read_owned_bytes(
+                BASE,
+                6,
+                ReadLimits::new(6, 1)
+            )),
+            Err(ReadError::Memory(MemoryError::RegionLimitExceeded {
+                limit: 1
+            }))
+        ));
+    }
+
+    #[test]
+    fn reports_partial_bounded_string_copy() {
+        let memory = segmented(b"abc\0", 4);
+        memory.partial_on(PlatformOperation::Read, 1, 2).unwrap();
 
         assert!(matches!(
             scoped(&memory, |scope| scope.read_c_string_bytes(
-                address,
+                BASE,
                 4,
                 ReadLimits::new(4, 1)
             )),
@@ -363,28 +200,10 @@ mod tests {
     }
 
     #[test]
-    fn reads_unaligned_native_scalar_and_null_address_value() {
-        let mut bytes = vec![0xff];
-        bytes.extend_from_slice(&0x1122_3344_u32.to_ne_bytes());
-        bytes.extend_from_slice(&0usize.to_ne_bytes());
-        let memory = SegmentedMemory::new(&bytes, bytes.len());
-
-        let (scalar, pointer) = scoped(&memory, |scope| {
-            Ok::<_, MemoryError>((
-                scope.read_u32(Address::new(1))?,
-                scope.read_address(Address::new(5))?,
-            ))
-        })
-        .unwrap();
-        assert_eq!(scalar, 0x1122_3344);
-        assert_eq!(pointer, Address::NULL);
-    }
-
-    #[test]
     fn allocation_is_checked_before_copy() {
-        let memory = SegmentedMemory::new(b"abcdef", 3);
+        let memory = segmented(b"abcdef", 3);
         let error = scoped(&memory, |scope| {
-            scope.read_owned_bytes(Address::NULL, 6, ReadLimits::new(5, 2))
+            scope.read_owned_bytes(BASE, 6, ReadLimits::new(5, 2))
         })
         .unwrap_err();
         assert!(matches!(
@@ -394,28 +213,21 @@ mod tests {
                 limit: 5
             })
         ));
+        assert!(memory.access_log().is_empty());
     }
 
     #[test]
     fn c_string_can_end_at_or_cross_a_mapping_boundary() {
-        let ending = SegmentedMemory::new(b"abc\0tail", 4);
-        let crossing = SegmentedMemory::new(b"abcdef\0tail", 3);
+        let ending = segmented(b"abc\0tail", 4);
+        let crossing = segmented(b"abcdef\0tail", 3);
 
         assert_eq!(
-            scoped(&ending, |scope| scope.read_c_string_bytes(
-                Address::NULL,
-                4,
-                LIMITS
-            ))
-            .unwrap(),
+            scoped(&ending, |scope| scope.read_c_string_bytes(BASE, 4, LIMITS)).unwrap(),
             b"abc"
         );
         assert_eq!(
-            scoped(&crossing, |scope| scope.read_c_string_bytes(
-                Address::NULL,
-                8,
-                LIMITS
-            ))
+            scoped(&crossing, |scope| scope
+                .read_c_string_bytes(BASE, 8, LIMITS))
             .unwrap(),
             b"abcdef"
         );
@@ -423,33 +235,25 @@ mod tests {
 
     #[test]
     fn c_string_supports_empty_and_one_byte_values() {
-        let memory = SegmentedMemory::new(b"\0x\0", 1);
+        let memory = segmented(b"\0x\0", 1);
         scoped(&memory, |scope| {
-            assert_eq!(
-                scope.read_c_string_bytes(Address::NULL, 3, LIMITS).unwrap(),
-                b""
-            );
-            assert_eq!(
-                scope
-                    .read_c_string_bytes(Address::new(1), 2, LIMITS)
-                    .unwrap(),
-                b"x"
-            );
+            assert_eq!(scope.read_c_string_bytes(BASE, 3, LIMITS).unwrap(), b"");
+            assert_eq!(scope.read_c_string_bytes(at(1), 2, LIMITS).unwrap(), b"x");
         });
     }
 
     #[test]
     fn c_string_reports_unterminated_and_region_limit() {
-        let memory = SegmentedMemory::new(b"abcdef", 3);
+        let memory = segmented(b"abcdef", 3);
         scoped(&memory, |scope| {
             assert!(matches!(
-                scope.read_c_string_bytes(Address::NULL, 6, LIMITS),
+                scope.read_c_string_bytes(BASE, 6, LIMITS),
                 Err(ReadError::Memory(MemoryError::UnterminatedString {
                     max_len: 6
                 }))
             ));
             assert!(matches!(
-                scope.read_c_string_bytes(Address::NULL, 6, ReadLimits::new(6, 1)),
+                scope.read_c_string_bytes(BASE, 6, ReadLimits::new(6, 1)),
                 Err(ReadError::Memory(MemoryError::RegionLimitExceeded {
                     limit: 1
                 }))

@@ -92,13 +92,11 @@ impl<M: DirectMemoryAccess + ?Sized> PlanMemory for ScopedPlanMemory<'_, '_, M> 
         _purpose: ReadPurpose,
         destination: &mut [u8],
     ) -> Result<(), Self::Error> {
-        let address = checked_address(target_address)?;
-        self.scope.check_range(
-            address.checked_range(destination.len())?,
-            Access::READ,
+        self.scope.read_bytes_within(
+            checked_address(target_address)?,
+            destination,
             self.max_regions_per_read,
-        )?;
-        self.scope.read_bytes_into(address, destination)
+        )
     }
 }
 

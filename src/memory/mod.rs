@@ -1,12 +1,22 @@
-//! Checked address arithmetic and process-memory access contracts.
+//! Checked address arithmetic and current-process memory access.
 //!
-//! [`MemoryMap`] performs bounded, complete-range validation. That validation
-//! is deliberately separate from copying: mappings are snapshots and cannot
-//! prove allocation lifetime, initialization, or synchronization.
+//! Foreign memory is only ever copied, never borrowed, and only inside a scope.
+//! [`ProcessMemory::with_scope`] (or [`with_direct_memory_scope`] for another
+//! backend) hands a closure a [`DirectMemoryScope`]. That unsafe call is the
+//! one place the caller promises what a mapping query can't prove: every range
+//! the closure copies stays allocated, mapped, permitted, and initialized from
+//! its preflight until its copy completes.
+//!
+//! Inside the scope every copy is safe to request. The scope first walks the
+//! complete range through the backend's [`MemoryMap`], rejecting gaps,
+//! missing permissions, and walks longer than a region bound, and only then
+//! asks the [`DirectMemoryAccess`] backend for a raw byte copy. The scope's
+//! lifetime brand keeps it, and anything borrowing it, inside the closure.
 
 use std::fmt;
 use std::marker::PhantomData;
 use std::mem::{size_of, MaybeUninit};
+use std::ptr;
 use std::rc::Rc;
 
 use bitflags::bitflags;
@@ -215,7 +225,7 @@ impl MemoryRegion {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum PlatformOperation {
     Query,
     Read,
@@ -280,85 +290,135 @@ pub fn validate_alignment(alignment: usize) -> Result<(), MemoryError> {
     }
 }
 
-fn reject_read_overlap(address: Address, output: &mut [u8]) -> Result<(), MemoryError> {
-    if output.is_empty() {
-        return Err(MemoryError::ZeroLength);
-    }
-    let source_range = address.checked_range(output.len())?;
-    let destination = Address::new(output.as_mut_ptr() as usize).checked_range(output.len())?;
-    if source_range.overlaps(destination) {
-        Err(MemoryError::OverlappingRanges {
-            source_range,
-            destination,
-        })
-    } else {
-        Ok(())
-    }
-}
-
 /// Supplies point-in-time mapping information for current-process addresses.
 pub trait MemoryMap: Send + Sync {
     fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError>;
 
+    /// Checks that every byte of `range` is mapped with `required` access,
+    /// walking at most `max_regions` mappings.
     fn check_range(
         &self,
         range: AddressRange,
         required: Access,
         max_regions: usize,
     ) -> Result<(), MemoryError> {
-        if max_regions == 0 {
-            return Err(MemoryError::RegionLimitExceeded { limit: 0 });
-        }
-
-        let mut cursor = range.start();
-        for _ in 0..max_regions {
-            let region = self.region_containing(cursor)?;
-            if !region.contains(cursor) || region.range.end() <= cursor {
-                return Err(MemoryError::NonProgressingRegion { address: cursor });
-            }
-            if !region.access.contains(required) {
-                return Err(MemoryError::PermissionDenied {
-                    address: cursor,
-                    required,
-                    actual: region.access,
-                });
-            }
-            if region.range.end() >= range.end() {
-                return Ok(());
-            }
-            cursor = region.range.end();
-        }
-
-        Err(MemoryError::RegionLimitExceeded { limit: max_regions })
+        RegionWalk::new(range, required, max_regions, |address| {
+            self.region_containing(address)
+        })
+        .try_for_each(|chunk| chunk.map(drop))
     }
 }
 
-/// Direct, in-process byte copying after complete-range preflight.
+/// Walks the mappings covering a range in address order.
+///
+/// Each item is the part of the range inside one mapping that grants the
+/// required access. The walk ends after the range is covered or at the first
+/// error: a gap, a missing permission, a region that doesn't contain the
+/// cursor, or more than `max_regions` mappings.
+struct RegionWalk<F> {
+    region_containing: F,
+    required: Access,
+    end: Address,
+    cursor: Option<Address>,
+    visited: usize,
+    max_regions: usize,
+}
+
+impl<F> RegionWalk<F>
+where
+    F: FnMut(Address) -> Result<MemoryRegion, MemoryError>,
+{
+    fn new(
+        range: AddressRange,
+        required: Access,
+        max_regions: usize,
+        region_containing: F,
+    ) -> Self {
+        Self {
+            region_containing,
+            required,
+            end: range.end(),
+            cursor: Some(range.start()),
+            visited: 0,
+            max_regions,
+        }
+    }
+
+    fn chunk_at(&mut self, cursor: Address) -> Result<AddressRange, MemoryError> {
+        if self.visited == self.max_regions {
+            return Err(MemoryError::RegionLimitExceeded {
+                limit: self.max_regions,
+            });
+        }
+        self.visited += 1;
+
+        let region = (self.region_containing)(cursor)?;
+        if !region.contains(cursor) {
+            return Err(MemoryError::NonProgressingRegion { address: cursor });
+        }
+        if !region.access.contains(self.required) {
+            return Err(MemoryError::PermissionDenied {
+                address: cursor,
+                required: self.required,
+                actual: region.access,
+            });
+        }
+
+        // Non-empty: the region contains the cursor, and the cursor is
+        // always below the end of the walked range.
+        Ok(AddressRange {
+            start: cursor,
+            end: region.range.end().min(self.end),
+        })
+    }
+}
+
+impl<F> Iterator for RegionWalk<F>
+where
+    F: FnMut(Address) -> Result<MemoryRegion, MemoryError>,
+{
+    type Item = Result<AddressRange, MemoryError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let cursor = self.cursor.take()?;
+        let chunk = self.chunk_at(cursor);
+        if let Ok(chunk) = chunk {
+            self.cursor = (chunk.end() < self.end).then_some(chunk.end());
+        }
+        Some(chunk)
+    }
+}
+
+/// Raw byte copies for a backend whose mappings [`MemoryMap`] describes.
+///
+/// Backends only copy. [`DirectMemoryScope`] owns preflight: each scoped copy
+/// walks its complete range with [`MemoryMap::check_range`] first (bounded by
+/// the caller's `max_regions` where an API takes one, [`DEFAULT_MAX_REGIONS`]
+/// otherwise) and calls these methods only for a range that passed, so a
+/// backend never re-walks it.
 ///
 /// # Safety
 ///
-/// Implementations must not construct references from `address`. Callers must
-/// keep the full range mapped, permitted, and initialized where read from the
-/// beginning of preflight through completion of the copy, and must uphold all
-/// raw-pointer synchronization requirements.
+/// Implementations must not construct references from `address`, and must
+/// copy exactly the requested bytes or report an error.
 pub trait DirectMemoryAccess: MemoryMap {
-    /// Copies exactly `output.len()` bytes into `output` after preflight.
+    /// Copies exactly `output.len()` bytes from `address` into `output`.
     ///
     /// # Safety
     ///
-    /// The full source range must remain mapped, readable, initialized, valid
-    /// for raw copying, and properly synchronized through the operation.
+    /// The full source range must be mapped, readable, initialized, valid for
+    /// raw copying, and properly synchronized through the operation.
     unsafe fn read_bytes_into(
         &self,
         address: Address,
         output: &mut [u8],
     ) -> Result<(), MemoryError>;
 
-    /// Copies exactly `bytes.len()` bytes to `address` after preflight.
+    /// Copies exactly `bytes.len()` bytes to `address`.
     ///
     /// # Safety
     ///
-    /// The full destination range must remain mapped, writable, valid for raw
+    /// The full destination range must be mapped, writable, valid for raw
     /// copying, and properly synchronized. Replacing the bytes must preserve
     /// all foreign program invariants.
     unsafe fn write_bytes_from(&self, address: Address, bytes: &[u8]) -> Result<(), MemoryError>;
@@ -378,20 +438,43 @@ impl ProcessMemory {
         Self { _private: () }
     }
 
-    /// Establishes the stability contract for checked direct operations once.
+    /// Runs `operation` with a direct-access scope over the current process.
     ///
     /// # Safety
     ///
-    /// Every range used by `operation`, including dynamically derived ranges,
-    /// must remain allocated, mapped, permitted, initialized where read, valid
-    /// for raw access, and correctly synchronized from its final preflight
-    /// through its copy. Values borrowing the fresh scope cannot escape.
+    /// The contract of [`with_direct_memory_scope`] applies.
     pub unsafe fn with_scope<R>(
         &self,
         operation: impl for<'scope> FnOnce(&mut DirectMemoryScope<'scope, Self>) -> R,
     ) -> R {
         // SAFETY: delegated to this method's caller.
         unsafe { with_direct_memory_scope(self, operation) }
+    }
+}
+
+impl DirectMemoryAccess for ProcessMemory {
+    unsafe fn read_bytes_into(
+        &self,
+        address: Address,
+        output: &mut [u8],
+    ) -> Result<(), MemoryError> {
+        // SAFETY: the caller keeps the source range mapped, readable, and
+        // initialized through this overlap-tolerant byte copy.
+        unsafe {
+            ptr::copy(
+                address.get() as *const u8,
+                output.as_mut_ptr(),
+                output.len(),
+            )
+        };
+        Ok(())
+    }
+
+    unsafe fn write_bytes_from(&self, address: Address, bytes: &[u8]) -> Result<(), MemoryError> {
+        // SAFETY: the caller keeps the destination range mapped and writable
+        // and guarantees the semantic validity of the write.
+        unsafe { ptr::copy(bytes.as_ptr(), address.get() as *mut u8, bytes.len()) };
+        Ok(())
     }
 }
 
@@ -404,33 +487,18 @@ impl MemoryMap for ProcessMemory {
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-impl DirectMemoryAccess for ProcessMemory {
-    unsafe fn read_bytes_into(
-        &self,
-        _address: Address,
-        _output: &mut [u8],
-    ) -> Result<(), MemoryError> {
-        Err(MemoryError::UnsupportedPlatform {
-            operation: PlatformOperation::Read,
-        })
-    }
-
-    unsafe fn write_bytes_from(&self, _address: Address, _bytes: &[u8]) -> Result<(), MemoryError> {
-        Err(MemoryError::UnsupportedPlatform {
-            operation: PlatformOperation::Write,
-        })
-    }
-}
-
-/// Runs a direct operation in a fresh, invariant, non-thread-transferable scope.
+/// Runs `operation` in a fresh direct-access scope over `memory`.
+///
+/// The scope is invariant in its lifetime and can't leave `operation` or cross
+/// threads. Every copy through it preflights its range against `memory`'s
+/// mappings before the backend copies.
 ///
 /// # Safety
 ///
-/// The caller must uphold the same scope-wide contract documented by
-/// this function for `memory` and every access in `operation`: all copied
-/// ranges must remain allocated, mapped, permitted, initialized where read,
-/// valid for raw access, and properly synchronized through each copy.
+/// Preflight is a snapshot, so the caller guarantees the rest: every range
+/// `operation` copies, including ranges derived from copied data, must stay
+/// allocated, mapped, permitted, initialized where read, valid for raw access,
+/// and properly synchronized from its preflight until its copy completes.
 pub unsafe fn with_direct_memory_scope<M, R>(
     memory: &M,
     operation: impl for<'scope> FnOnce(&mut DirectMemoryScope<'scope, M>) -> R,
@@ -477,15 +545,39 @@ impl<M: DirectMemoryAccess + ?Sized> DirectMemoryScope<'_, M> {
         self.memory.check_range(range, required, max_regions)
     }
 
-    /// Copies bytes under the contract established when this scope was made.
+    /// Copies exactly `output.len()` bytes from a readable range.
     pub fn read_bytes_into(&self, address: Address, output: &mut [u8]) -> Result<(), MemoryError> {
-        reject_read_overlap(address, output)?;
-        // SAFETY: creation of the scope established the backend preconditions;
-        // overlap with the Rust output borrow was rejected above.
-        unsafe { self.memory.read_bytes_into(address, output) }
+        self.read_bytes_within(address, output, DEFAULT_MAX_REGIONS)
     }
 
-    /// Copies a value under the contract established when this scope was made.
+    /// Like [`Self::read_bytes_into`], walking at most `max_regions` mappings.
+    pub(crate) fn read_bytes_within(
+        &self,
+        address: Address,
+        output: &mut [u8],
+        max_regions: usize,
+    ) -> Result<(), MemoryError> {
+        let source = address.checked_range(output.len())?;
+        self.check_range(source, Access::READ, max_regions)?;
+        self.copy_checked(source, output)
+    }
+
+    /// Copies `source`, which the caller has just checked readable, into a
+    /// buffer of the same length.
+    fn copy_checked(&self, source: AddressRange, output: &mut [u8]) -> Result<(), MemoryError> {
+        let destination = Address::new(output.as_mut_ptr() as usize).checked_range(output.len())?;
+        if source.overlaps(destination) {
+            return Err(MemoryError::OverlappingRanges {
+                source_range: source,
+                destination,
+            });
+        }
+        // SAFETY: `source` passed preflight and the scope's creator keeps it
+        // stable through the copy; it doesn't overlap the Rust output borrow.
+        unsafe { self.memory.read_bytes_into(source.start(), output) }
+    }
+
+    /// Copies a value from a readable range.
     ///
     /// Types with invalid bit patterns are rejected at compile time:
     ///
@@ -503,19 +595,23 @@ impl<M: DirectMemoryAccess + ?Sized> DirectMemoryScope<'_, M> {
         address: Address,
     ) -> Result<T, MemoryError> {
         let mut value = MaybeUninit::<T>::uninit();
-        let len = size_of::<T>();
-        if len == 0 {
-            return Err(MemoryError::ZeroLength);
-        }
-        // SAFETY: MaybeUninit<T> is writable byte storage.
-        let output =
-            unsafe { std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), len) };
+        // SAFETY: MaybeUninit<T> is writable byte storage of `size_of::<T>()`.
+        let output = unsafe {
+            std::slice::from_raw_parts_mut(value.as_mut_ptr().cast::<u8>(), size_of::<T>())
+        };
         self.read_bytes_into(address, output)?;
         // SAFETY: the exact successful copy initialized every byte and T accepts
         // every initialized bit pattern.
         Ok(unsafe { value.assume_init() })
     }
 
+    /// Copies a native-width pointer value without dereferencing it.
+    pub fn read_address(&self, address: Address) -> Result<Address, MemoryError> {
+        self.read_value::<usize>(address).map(Address::new)
+    }
+
+    /// Copies `bytes` to a writable range.
+    ///
     /// # Safety
     ///
     /// Replacing these foreign bytes must preserve host program invariants.
@@ -524,11 +620,11 @@ impl<M: DirectMemoryAccess + ?Sized> DirectMemoryScope<'_, M> {
         address: Address,
         bytes: &[u8],
     ) -> Result<(), MemoryError> {
-        if bytes.is_empty() {
-            return Err(MemoryError::ZeroLength);
-        }
-        // SAFETY: scope creation established raw-access validity; semantic
-        // validity is delegated to this method's caller.
+        let destination = address.checked_range(bytes.len())?;
+        self.check_range(destination, Access::WRITE, DEFAULT_MAX_REGIONS)?;
+        // SAFETY: `destination` passed preflight and the scope's creator keeps
+        // it stable through the copy; semantic validity is delegated to this
+        // method's caller.
         unsafe { self.memory.write_bytes_from(address, bytes) }
     }
 }
@@ -549,6 +645,7 @@ mod windows;
 
 #[cfg(test)]
 mod tests {
+    use super::testing::FakeMemory;
     use super::*;
     use proptest::prelude::*;
 
@@ -594,32 +691,28 @@ mod tests {
         assert!(!Address::new(9).is_aligned_to(8).unwrap());
     }
 
-    struct Regions(Vec<MemoryRegion>);
-
-    impl MemoryMap for Regions {
-        fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError> {
-            self.0
-                .iter()
-                .copied()
-                .find(|region| region.contains(address))
-                .ok_or(MemoryError::Unmapped { address })
+    /// Maps zero-filled regions given as `(start, len, access)`.
+    fn regions(layout: &[(usize, usize, Access)]) -> FakeMemory {
+        let memory = FakeMemory::new();
+        for &(start, len, access) in layout {
+            memory
+                .map(
+                    Address::new(start),
+                    vec![0; len],
+                    access,
+                    RegionKind::Private,
+                    None,
+                )
+                .unwrap();
         }
-    }
-
-    fn region(start: usize, len: usize, access: Access) -> MemoryRegion {
-        MemoryRegion {
-            range: AddressRange::new(Address::new(start), len).unwrap(),
-            access,
-            kind: RegionKind::Private,
-            module: None,
-        }
+        memory
     }
 
     #[test]
     fn complete_range_walks_adjacent_regions() {
-        let map = Regions(vec![
-            region(0x1000, 0x10, Access::READ),
-            region(0x1010, 0x10, Access::READ | Access::WRITE),
+        let map = regions(&[
+            (0x1000, 0x10, Access::READ),
+            (0x1010, 0x10, Access::READ | Access::WRITE),
         ]);
         let requested = AddressRange::new(Address::new(0x1008), 0x18).unwrap();
         assert_eq!(map.check_range(requested, Access::READ, 2), Ok(()));
@@ -635,10 +728,7 @@ mod tests {
 
     #[test]
     fn complete_range_rejects_gaps_and_region_limit() {
-        let map = Regions(vec![
-            region(0x1000, 0x10, Access::READ),
-            region(0x1020, 0x10, Access::READ),
-        ]);
+        let map = regions(&[(0x1000, 0x10, Access::READ), (0x1020, 0x10, Access::READ)]);
         let requested = AddressRange::new(Address::new(0x1008), 0x20).unwrap();
         assert_eq!(
             map.check_range(requested, Access::READ, 2),
@@ -647,110 +737,96 @@ mod tests {
             })
         );
 
-        let adjacent = Regions(vec![
-            region(0x1000, 0x10, Access::READ),
-            region(0x1010, 0x10, Access::READ),
-        ]);
+        let adjacent = regions(&[(0x1000, 0x10, Access::READ), (0x1010, 0x10, Access::READ)]);
+        let requested = AddressRange::new(Address::new(0x1008), 0x10).unwrap();
         assert_eq!(
             adjacent.check_range(requested, Access::READ, 1),
             Err(MemoryError::RegionLimitExceeded { limit: 1 })
         );
+        assert_eq!(
+            adjacent.check_range(requested, Access::READ, 0),
+            Err(MemoryError::RegionLimitExceeded { limit: 0 })
+        );
     }
 
-    struct StableMemory {
-        region: MemoryRegion,
-    }
+    #[test]
+    fn scoped_reads_preflight_before_the_backend_copies() {
+        let memory = regions(&[(0x1000, 4, Access::READ), (0x1004, 4, Access::empty())]);
+        let result = unsafe {
+            with_direct_memory_scope(&memory, |scope| {
+                scope.read_value::<u64>(Address::new(0x1000))
+            })
+        };
 
-    impl StableMemory {
-        fn around<T>(value: &T, access: Access) -> Self {
-            let start = Address::new(value as *const T as usize);
-            Self {
-                region: MemoryRegion {
-                    range: start.checked_range(size_of::<T>()).unwrap(),
-                    access,
-                    kind: RegionKind::Private,
-                    module: None,
-                },
-            }
-        }
-
-        fn bytes(bytes: &[u8], access: Access) -> Self {
-            Self {
-                region: MemoryRegion {
-                    range: Address::new(bytes.as_ptr() as usize)
-                        .checked_range(bytes.len())
-                        .unwrap(),
-                    access,
-                    kind: RegionKind::Private,
-                    module: None,
-                },
-            }
-        }
-    }
-
-    impl MemoryMap for StableMemory {
-        fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError> {
-            if self.region.contains(address) {
-                Ok(self.region)
-            } else {
-                Err(MemoryError::Unmapped { address })
-            }
-        }
-    }
-
-    impl DirectMemoryAccess for StableMemory {
-        unsafe fn read_bytes_into(
-            &self,
-            address: Address,
-            output: &mut [u8],
-        ) -> Result<(), MemoryError> {
-            let range = address.checked_range(output.len())?;
-            self.check_range(range, Access::READ, DEFAULT_MAX_REGIONS)?;
-            // SAFETY: this test backend is used only with stable Rust-owned
-            // allocations that cover the validated numeric range.
-            unsafe {
-                std::ptr::copy(
-                    address.get() as *const u8,
-                    output.as_mut_ptr(),
-                    output.len(),
-                )
-            };
-            Ok(())
-        }
-
-        unsafe fn write_bytes_from(
-            &self,
-            address: Address,
-            bytes: &[u8],
-        ) -> Result<(), MemoryError> {
-            let range = address.checked_range(bytes.len())?;
-            self.check_range(range, Access::WRITE, DEFAULT_MAX_REGIONS)?;
-            // SAFETY: same controlled-allocation contract as the read method.
-            unsafe { std::ptr::copy(bytes.as_ptr(), address.get() as *mut u8, bytes.len()) };
-            Ok(())
-        }
+        assert_eq!(
+            result,
+            Err(MemoryError::PermissionDenied {
+                address: Address::new(0x1004),
+                required: Access::READ,
+                actual: Access::empty(),
+            })
+        );
+        let log: Vec<_> = memory
+            .access_log()
+            .iter()
+            .map(|entry| (entry.operation, entry.address))
+            .collect();
+        assert_eq!(
+            log,
+            [
+                (PlatformOperation::Query, Address::new(0x1000)),
+                (PlatformOperation::Query, Address::new(0x1004)),
+            ]
+        );
     }
 
     #[test]
     fn scoped_copy_reads_owned_values() {
-        let value = 0x1122_3344_u32;
-        let memory = StableMemory::around(&value, Access::READ);
-        let address = Address::new(&value as *const u32 as usize);
+        let memory = FakeMemory::new();
+        memory
+            .map(
+                Address::new(0x1000),
+                0x1122_3344_u32.to_ne_bytes(),
+                Access::READ,
+                RegionKind::Private,
+                None,
+            )
+            .unwrap();
         let copied = unsafe {
-            with_direct_memory_scope(&memory, |scope| scope.read_value::<u32>(address).unwrap())
+            with_direct_memory_scope(&memory, |scope| {
+                scope.read_value::<u32>(Address::new(0x1000))
+            })
         };
-        assert_eq!(copied, value);
+        assert_eq!(copied, Ok(0x1122_3344));
     }
 
     #[test]
     fn scoped_copy_rejects_output_overlap() {
+        // The fake never dereferences, so a mapping at the output buffer's own
+        // address is only a number; the scope must still refuse the overlap.
         let mut bytes = [1_u8, 2, 3, 4];
-        let memory = StableMemory::bytes(&bytes, Access::READ);
         let address = Address::new(bytes.as_ptr() as usize);
+        let memory = regions(&[(address.get(), bytes.len(), Access::READ)]);
         let result = unsafe {
             with_direct_memory_scope(&memory, |scope| scope.read_bytes_into(address, &mut bytes))
         };
         assert!(matches!(result, Err(MemoryError::OverlappingRanges { .. })));
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[test]
+    fn process_memory_copies_stable_values_through_a_scope() {
+        let mut value = 0x0102_0304_u32;
+        let address = Address::new(&raw mut value as usize);
+        // SAFETY: `value` stays live, initialized, and exclusively accessed by
+        // this scope for both copies, and every bit pattern is a valid `u32`.
+        let copied = unsafe {
+            ProcessMemory::new().with_scope(|scope| {
+                scope.write_bytes_from(address, &9_u32.to_ne_bytes())?;
+                scope.read_value::<u32>(address)
+            })
+        };
+        assert_eq!(copied, Ok(9));
     }
 
     proptest! {

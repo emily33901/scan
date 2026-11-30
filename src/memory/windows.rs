@@ -1,8 +1,7 @@
-//! Windows mapping queries and current-process byte-copy backends.
+//! Windows mapping queries for the current process.
 
 use std::ffi::c_void;
 use std::mem::{size_of, zeroed};
-use std::ptr;
 
 use windows::Win32::System::Memory::{
     VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE,
@@ -11,43 +10,13 @@ use windows::Win32::System::Memory::{
 };
 
 use super::{
-    Access, Address, AddressRange, DirectMemoryAccess, MemoryError, MemoryMap, MemoryRegion,
-    PlatformOperation, ProcessMemory, RegionKind, DEFAULT_MAX_REGIONS,
+    Access, Address, AddressRange, MemoryError, MemoryMap, MemoryRegion, PlatformOperation,
+    ProcessMemory, RegionKind,
 };
 
 impl MemoryMap for ProcessMemory {
     fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError> {
         query_region(address)
-    }
-}
-
-impl DirectMemoryAccess for ProcessMemory {
-    unsafe fn read_bytes_into(
-        &self,
-        address: Address,
-        output: &mut [u8],
-    ) -> Result<(), MemoryError> {
-        let range = address.checked_range(output.len())?;
-        self.check_range(range, Access::READ, DEFAULT_MAX_REGIONS)?;
-        // SAFETY: the trait caller keeps the validated source range alive and
-        // readable for the copy. `ptr::copy` deliberately permits overlap.
-        unsafe {
-            ptr::copy(
-                address.get() as *const u8,
-                output.as_mut_ptr(),
-                output.len(),
-            )
-        };
-        Ok(())
-    }
-
-    unsafe fn write_bytes_from(&self, address: Address, bytes: &[u8]) -> Result<(), MemoryError> {
-        let range = address.checked_range(bytes.len())?;
-        self.check_range(range, Access::WRITE, DEFAULT_MAX_REGIONS)?;
-        // SAFETY: the trait caller keeps the validated destination range alive
-        // and writable and is responsible for the foreign object's invariants.
-        unsafe { ptr::copy(bytes.as_ptr(), address.get() as *mut u8, bytes.len()) };
-        Ok(())
     }
 }
 
@@ -151,33 +120,5 @@ mod tests {
         let region = ProcessMemory::new().region_containing(address).unwrap();
         assert!(region.range.contains(address));
         assert!(region.access.contains(Access::READ));
-    }
-
-    #[test]
-    fn direct_backend_copies_a_stable_value() {
-        let value = 0x0102_0304_u32;
-        let address = Address::new(&value as *const u32 as usize);
-        let mut output = [0_u8; size_of::<u32>()];
-        // SAFETY: `value` remains live and readable throughout the copy.
-        unsafe {
-            ProcessMemory::new()
-                .read_bytes_into(address, &mut output)
-                .unwrap()
-        };
-        assert_eq!(u32::from_ne_bytes(output), value);
-    }
-
-    #[test]
-    fn direct_backend_writes_a_stable_value() {
-        let mut value = 3_u32;
-        let address = Address::new(&mut value as *mut u32 as usize);
-        // SAFETY: `value` remains live and exclusively accessible throughout
-        // the write, and every byte pattern is valid for `u32`.
-        unsafe {
-            ProcessMemory::new()
-                .write_bytes_from(address, &9_u32.to_ne_bytes())
-                .unwrap()
-        };
-        assert_eq!(value, 9);
     }
 }

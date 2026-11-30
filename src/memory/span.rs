@@ -5,7 +5,7 @@ use std::mem::{align_of, size_of};
 use thiserror::Error;
 
 use super::{
-    Access, Address, DirectMemoryAccess, DirectMemoryScope, MemoryError, MemoryMap,
+    validate_alignment, Access, Address, DirectMemoryAccess, DirectMemoryScope, MemoryError,
     DEFAULT_MAX_REGIONS,
 };
 
@@ -40,9 +40,6 @@ pub struct ForeignVectorLayout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ForeignSpan {
     begin: Address,
-    end: Address,
-    capacity: Option<Address>,
-    len: usize,
     byte_len: usize,
     element_size: usize,
     element_alignment: usize,
@@ -57,40 +54,54 @@ impl ForeignSpan {
         layout: ForeignVectorLayout,
         access: Access,
     ) -> Result<Self, ForeignSpanError> {
-        let begin = read_pointer_scoped(scope, vector, layout.begin_offset, "begin")?;
-        let end = read_pointer_scoped(scope, vector, layout.end_offset, "end")?;
-        let capacity = match layout.capacity_offset {
-            Some(offset) => Some(read_pointer_scoped(scope, vector, offset, "capacity")?),
-            None => None,
+        let read_pointer = |offset: i64, field: &'static str| {
+            vector
+                .checked_add_signed(offset)
+                .and_then(|address| scope.read_address(address))
+                .map_err(|source| ForeignSpanError::Metadata { field, source })
         };
-        Self::validate(scope.memory(), begin, end, capacity, layout, access)
+        let begin = read_pointer(layout.begin_offset, "begin")?;
+        let end = read_pointer(layout.end_offset, "end")?;
+        let capacity = layout
+            .capacity_offset
+            .map(|offset| read_pointer(offset, "capacity"))
+            .transpose()?;
+        Self::validate(scope, begin, end, capacity, layout, access)
     }
 
-    fn validate<M: MemoryMap + ?Sized>(
-        memory: &M,
+    fn validate<M: DirectMemoryAccess + ?Sized>(
+        scope: &DirectMemoryScope<'_, M>,
         begin: Address,
         end: Address,
         capacity: Option<Address>,
         layout: ForeignVectorLayout,
         access: Access,
     ) -> Result<Self, ForeignSpanError> {
-        validate_layout(layout)?;
+        if layout.element_size == 0 {
+            return Err(ForeignSpanError::ZeroElementSize);
+        }
+        validate_alignment(layout.element_alignment)?;
+        let empty = Self {
+            begin,
+            byte_len: 0,
+            element_size: layout.element_size,
+            element_alignment: layout.element_alignment,
+            access,
+        };
 
-        let pointers_are_all_null =
-            begin.is_null() && end.is_null() && capacity.map(Address::is_null).unwrap_or(true);
-        let any_pointer_is_null =
-            begin.is_null() || end.is_null() || capacity.map(Address::is_null).unwrap_or(false);
-
-        if any_pointer_is_null && !pointers_are_all_null {
+        let pointers = [Some(begin), Some(end), capacity];
+        let all_null = pointers.iter().flatten().all(|pointer| pointer.is_null());
+        let any_null = pointers.iter().flatten().any(|pointer| pointer.is_null());
+        if any_null && !all_null {
             return Err(ForeignSpanError::MixedNullMetadata);
         }
-        if pointers_are_all_null {
-            if layout.empty_policy == EmptySpanPolicy::RequireNonNull {
-                return Err(ForeignSpanError::EmptyPolicyViolation {
+        if all_null {
+            return match layout.empty_policy {
+                EmptySpanPolicy::RequireNonNull => Err(ForeignSpanError::EmptyPolicyViolation {
                     policy: layout.empty_policy,
-                });
-            }
-            return Ok(Self::empty(begin, end, capacity, layout, access));
+                }),
+                _ => Ok(empty),
+            };
         }
         if layout.empty_policy == EmptySpanPolicy::RequireNull && begin == end {
             return Err(ForeignSpanError::EmptyPolicyViolation {
@@ -106,10 +117,7 @@ impl ForeignSpan {
             if capacity < end {
                 return Err(ForeignSpanError::CapacityBeforeEnd { end, capacity });
             }
-            let capacity_bytes = capacity
-                .get()
-                .checked_sub(begin.get())
-                .ok_or(ForeignSpanError::CapacityBeforeEnd { end, capacity })?;
+            let capacity_bytes = capacity.get() - begin.get();
             if capacity_bytes % layout.element_size != 0 {
                 return Err(ForeignSpanError::IndivisibleCapacity {
                     bytes: capacity_bytes,
@@ -130,76 +138,29 @@ impl ForeignSpan {
                 element_size: layout.element_size,
             });
         }
-        begin
-            .require_alignment(layout.element_alignment)
-            .map_err(ForeignSpanError::Memory)?;
-        end.require_alignment(layout.element_alignment)
-            .map_err(ForeignSpanError::Memory)?;
-        if let Some(capacity) = capacity {
-            capacity
-                .require_alignment(layout.element_alignment)
-                .map_err(ForeignSpanError::Memory)?;
+        for pointer in pointers.into_iter().flatten() {
+            pointer.require_alignment(layout.element_alignment)?;
         }
-        if byte_len > isize::MAX as usize {
-            return Err(ForeignSpanError::ByteLengthExceeded {
-                bytes: byte_len,
-                limit: isize::MAX as usize,
-            });
-        }
-        let len = byte_len / layout.element_size;
-        if len > layout.max_elements {
+
+        let span = Self { byte_len, ..empty };
+        if span.len() > layout.max_elements {
             return Err(ForeignSpanError::ElementLimitExceeded {
-                elements: len,
+                elements: span.len(),
                 limit: layout.max_elements,
             });
         }
-
         if byte_len != 0 {
-            let range = begin
-                .checked_range(byte_len)
-                .map_err(ForeignSpanError::Memory)?;
-            memory
-                .check_range(range, access, DEFAULT_MAX_REGIONS)
-                .map_err(ForeignSpanError::Memory)?;
+            scope.check_range(begin.checked_range(byte_len)?, access, DEFAULT_MAX_REGIONS)?;
         }
-
-        Ok(Self {
-            begin,
-            end,
-            capacity,
-            len,
-            byte_len,
-            element_size: layout.element_size,
-            element_alignment: layout.element_alignment,
-            access,
-        })
-    }
-
-    const fn empty(
-        begin: Address,
-        end: Address,
-        capacity: Option<Address>,
-        layout: ForeignVectorLayout,
-        access: Access,
-    ) -> Self {
-        Self {
-            begin,
-            end,
-            capacity,
-            len: 0,
-            byte_len: 0,
-            element_size: layout.element_size,
-            element_alignment: layout.element_alignment,
-            access,
-        }
+        Ok(span)
     }
 
     pub const fn len(self) -> usize {
-        self.len
+        self.byte_len / self.element_size
     }
 
     pub const fn is_empty(self) -> bool {
-        self.len == 0
+        self.byte_len == 0
     }
 
     pub const fn byte_len(self) -> usize {
@@ -213,7 +174,7 @@ impl ForeignSpan {
         index: usize,
     ) -> Result<T, ForeignSpanError> {
         let address = self.element_address::<T>(index, Access::READ)?;
-        scope.read_value(address).map_err(ForeignSpanError::Memory)
+        Ok(scope.read_value(address)?)
     }
 
     /// Performs one exact scoped transfer for the entire span.
@@ -226,14 +187,21 @@ impl ForeignSpan {
         scope: &mut DirectMemoryScope<'_, M>,
         bytes: &[u8],
     ) -> Result<(), ForeignSpanError> {
-        self.check_bulk_write(bytes)?;
+        self.check_access(Access::WRITE)?;
+        if bytes.len() != self.byte_len {
+            return Err(ForeignSpanError::BulkLengthMismatch {
+                expected: self.byte_len,
+                actual: bytes.len(),
+            });
+        }
         if bytes.is_empty() {
             return Ok(());
         }
-        // SAFETY: `check_bulk_write` requires an exact-size transfer into the
-        // scope's validated writable span, and the caller guarantees that
-        // replacing all element bytes preserves host invariants.
-        unsafe { scope.write_bytes_from(self.begin, bytes) }.map_err(ForeignSpanError::Memory)
+        // SAFETY: the transfer exactly covers the span validated as writable,
+        // and the caller guarantees that replacing all element bytes preserves
+        // host invariants.
+        unsafe { scope.write_bytes_from(self.begin, bytes) }?;
+        Ok(())
     }
 
     fn element_address<T>(
@@ -243,32 +211,27 @@ impl ForeignSpan {
     ) -> Result<Address, ForeignSpanError> {
         self.check_type::<T>()?;
         self.check_access(required)?;
-        if index >= self.len {
+        if index >= self.len() {
             return Err(ForeignSpanError::IndexOutOfBounds {
                 index,
-                len: self.len,
+                len: self.len(),
             });
         }
-        let offset = index
-            .checked_mul(self.element_size)
-            .ok_or(ForeignSpanError::AddressOverflow)?;
-        self.begin
-            .checked_add(offset)
-            .map_err(ForeignSpanError::Memory)
+        // `index * element_size` is below `byte_len`, so it can't overflow.
+        Ok(self.begin.checked_add(index * self.element_size)?)
     }
 
     fn check_type<T>(self) -> Result<(), ForeignSpanError> {
         let actual_size = size_of::<T>();
-        if actual_size == 0 || actual_size != self.element_size {
+        if actual_size != self.element_size {
             return Err(ForeignSpanError::ElementSizeMismatch {
                 declared: self.element_size,
                 actual: actual_size,
             });
         }
+        // Both alignments are powers of two.
         let actual_alignment = align_of::<T>();
-        if self.element_alignment < actual_alignment
-            || self.element_alignment % actual_alignment != 0
-        {
+        if self.element_alignment % actual_alignment != 0 {
             return Err(ForeignSpanError::ElementAlignmentMismatch {
                 declared: self.element_alignment,
                 required: actual_alignment,
@@ -287,60 +250,6 @@ impl ForeignSpan {
             })
         }
     }
-
-    fn check_bulk_write(self, bytes: &[u8]) -> Result<(), ForeignSpanError> {
-        if !self.access.contains(Access::WRITE) {
-            return Err(ForeignSpanError::AccessNotValidated {
-                required: Access::WRITE,
-                validated: self.access,
-            });
-        }
-        if bytes.len() != self.byte_len {
-            return Err(ForeignSpanError::BulkLengthMismatch {
-                expected: self.byte_len,
-                actual: bytes.len(),
-            });
-        }
-        if bytes.is_empty() {
-            return Ok(());
-        }
-        Ok(())
-    }
-}
-
-fn validate_layout(layout: ForeignVectorLayout) -> Result<(), ForeignSpanError> {
-    if layout.element_size == 0 {
-        return Err(ForeignSpanError::ZeroElementSize);
-    }
-    if layout.element_alignment == 0 || !layout.element_alignment.is_power_of_two() {
-        return Err(ForeignSpanError::InvalidElementAlignment {
-            alignment: layout.element_alignment,
-        });
-    }
-    Ok(())
-}
-
-fn metadata_address(
-    vector: Address,
-    offset: i64,
-    field: &'static str,
-) -> Result<Address, ForeignSpanError> {
-    vector
-        .checked_add_signed(offset)
-        .map_err(|source| ForeignSpanError::Metadata { field, source })
-}
-
-fn read_pointer_scoped<M: DirectMemoryAccess + ?Sized>(
-    scope: &DirectMemoryScope<'_, M>,
-    vector: Address,
-    offset: i64,
-    field: &'static str,
-) -> Result<Address, ForeignSpanError> {
-    let address = metadata_address(vector, offset, field)?;
-    scope
-        .read_value::<usize>(address)
-        .map(Address::new)
-        .map_err(|source| ForeignSpanError::Metadata { field, source })
 }
 
 /// Errors produced while validating or accessing a foreign span.
@@ -354,11 +263,9 @@ pub enum ForeignSpanError {
         source: MemoryError,
     },
     #[error("foreign span memory validation failed")]
-    Memory(#[source] MemoryError),
+    Memory(#[from] MemoryError),
     #[error("foreign vector element size must be nonzero")]
     ZeroElementSize,
-    #[error("foreign vector element alignment {alignment} is not a nonzero power of two")]
-    InvalidElementAlignment { alignment: usize },
     #[error("foreign vector metadata mixes null and non-null pointers")]
     MixedNullMetadata,
     #[error("empty vector metadata violates {policy:?}")]
@@ -373,8 +280,6 @@ pub enum ForeignSpanError {
     IndivisibleCapacity { bytes: usize, element_size: usize },
     #[error("foreign span contains {elements} elements, exceeding limit {limit}")]
     ElementLimitExceeded { elements: usize, limit: usize },
-    #[error("foreign span byte length {bytes} exceeds reference limit {limit}")]
-    ByteLengthExceeded { bytes: usize, limit: usize },
     #[error("typed access size {actual} does not match declared element size {declared}")]
     ElementSizeMismatch { declared: usize, actual: usize },
     #[error("declared alignment {declared} does not satisfy typed alignment {required}")]
@@ -385,195 +290,70 @@ pub enum ForeignSpanError {
     AccessNotValidated { required: Access, validated: Access },
     #[error("bulk write length {actual} does not equal span byte length {expected}")]
     BulkLengthMismatch { expected: usize, actual: usize },
-    #[error("element address arithmetic overflowed")]
-    AddressOverflow,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::memory::{MemoryRegion, RegionKind};
-    use std::sync::RwLock;
+    use crate::memory::testing::FakeMemory;
+    use crate::memory::{with_direct_memory_scope, PlatformOperation, RegionKind};
 
-    struct StableMemory(Vec<MemoryRegion>);
+    const VECTOR: Address = Address::new(0x1000);
+    const ELEMENTS: usize = 0x2000;
 
-    impl MemoryMap for StableMemory {
-        fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError> {
-            self.0
-                .iter()
-                .copied()
-                .find(|region| region.contains(address))
-                .ok_or(MemoryError::Unmapped { address })
-        }
-    }
-
-    impl DirectMemoryAccess for StableMemory {
-        unsafe fn read_bytes_into(
-            &self,
-            address: Address,
-            output: &mut [u8],
-        ) -> Result<(), MemoryError> {
-            self.check_range(
-                address.checked_range(output.len())?,
-                Access::READ,
-                DEFAULT_MAX_REGIONS,
-            )?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    address.get() as *const u8,
-                    output.as_mut_ptr(),
-                    output.len(),
-                )
-            };
-            Ok(())
-        }
-
-        unsafe fn write_bytes_from(
-            &self,
-            address: Address,
-            bytes: &[u8],
-        ) -> Result<(), MemoryError> {
-            self.check_range(
-                address.checked_range(bytes.len())?,
-                Access::WRITE,
-                DEFAULT_MAX_REGIONS,
-            )?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), address.get() as *mut u8, bytes.len())
-            };
-            Ok(())
-        }
-    }
-
-    fn scoped<M: DirectMemoryAccess, R>(
-        memory: &M,
-        operation: impl FnOnce(&mut DirectMemoryScope<'_, M>) -> R,
+    fn scoped<R>(
+        memory: &FakeMemory,
+        operation: impl FnOnce(&mut DirectMemoryScope<'_, FakeMemory>) -> R,
     ) -> R {
-        // SAFETY: test backends copy to and from stable, owned test storage.
-        unsafe { super::super::with_direct_memory_scope(memory, operation) }
+        // SAFETY: FakeMemory copies only to and from its own synthetic storage.
+        unsafe { with_direct_memory_scope(memory, operation) }
     }
 
-    fn span_from<M: DirectMemoryAccess>(
-        memory: &M,
-        vector: Address,
+    fn span_from(
+        memory: &FakeMemory,
         layout: ForeignVectorLayout,
         access: Access,
     ) -> Result<ForeignSpan, ForeignSpanError> {
         scoped(memory, |scope| {
-            ForeignSpan::from_scope(scope, vector, layout, access)
+            ForeignSpan::from_scope(scope, VECTOR, layout, access)
         })
     }
 
-    fn region<T>(value: &T, access: Access) -> MemoryRegion {
-        let start = Address::new(value as *const T as usize);
-        MemoryRegion {
-            range: start.checked_range(size_of::<T>()).unwrap(),
-            access,
-            kind: RegionKind::Private,
-            module: None,
+    /// Maps `metadata` words at `VECTOR` and `elements` at `ELEMENTS`.
+    fn vector(metadata: &[usize], elements: &[u32], element_access: Access) -> FakeMemory {
+        let memory = FakeMemory::new();
+        map(
+            &memory,
+            VECTOR.get(),
+            bytemuck::cast_slice(metadata),
+            Access::READ,
+        );
+        if !elements.is_empty() {
+            map(
+                &memory,
+                ELEMENTS,
+                bytemuck::cast_slice(elements),
+                element_access,
+            );
         }
+        memory
     }
 
-    fn region_range(start: usize, len: usize, access: Access) -> MemoryRegion {
-        MemoryRegion {
-            range: Address::new(start).checked_range(len).unwrap(),
-            access,
-            kind: RegionKind::Private,
-            module: None,
-        }
+    fn map(memory: &FakeMemory, start: usize, bytes: &[u8], access: Access) {
+        memory
+            .map(
+                Address::new(start),
+                bytes,
+                access,
+                RegionKind::Private,
+                None,
+            )
+            .unwrap();
     }
 
-    struct DynamicMemory(RwLock<Vec<MemoryRegion>>);
-
-    impl MemoryMap for DynamicMemory {
-        fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError> {
-            self.0
-                .read()
-                .unwrap()
-                .iter()
-                .copied()
-                .find(|region| region.contains(address))
-                .ok_or(MemoryError::Unmapped { address })
-        }
-    }
-
-    impl DirectMemoryAccess for DynamicMemory {
-        unsafe fn read_bytes_into(
-            &self,
-            address: Address,
-            output: &mut [u8],
-        ) -> Result<(), MemoryError> {
-            self.check_range(
-                address.checked_range(output.len())?,
-                Access::READ,
-                DEFAULT_MAX_REGIONS,
-            )?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    address.get() as *const u8,
-                    output.as_mut_ptr(),
-                    output.len(),
-                )
-            };
-            Ok(())
-        }
-
-        unsafe fn write_bytes_from(
-            &self,
-            address: Address,
-            bytes: &[u8],
-        ) -> Result<(), MemoryError> {
-            self.check_range(
-                address.checked_range(bytes.len())?,
-                Access::WRITE,
-                DEFAULT_MAX_REGIONS,
-            )?;
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), address.get() as *mut u8, bytes.len())
-            };
-            Ok(())
-        }
-    }
-
-    struct PartialWriteMemory {
-        inner: StableMemory,
-        bytes_written: usize,
-    }
-
-    impl MemoryMap for PartialWriteMemory {
-        fn region_containing(&self, address: Address) -> Result<MemoryRegion, MemoryError> {
-            self.inner.region_containing(address)
-        }
-    }
-
-    impl DirectMemoryAccess for PartialWriteMemory {
-        unsafe fn read_bytes_into(
-            &self,
-            address: Address,
-            output: &mut [u8],
-        ) -> Result<(), MemoryError> {
-            unsafe { self.inner.read_bytes_into(address, output) }
-        }
-
-        unsafe fn write_bytes_from(
-            &self,
-            address: Address,
-            bytes: &[u8],
-        ) -> Result<(), MemoryError> {
-            self.check_range(
-                address.checked_range(bytes.len())?,
-                Access::WRITE,
-                DEFAULT_MAX_REGIONS,
-            )?;
-            let actual = self.bytes_written.min(bytes.len());
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), address.get() as *mut u8, actual)
-            };
-            Err(MemoryError::PartialWrite {
-                expected: bytes.len(),
-                actual,
-            })
-        }
+    /// Metadata words for a vector of `len` and `capacity` `u32`s at `ELEMENTS`.
+    fn words(len: usize, capacity: usize) -> [usize; 3] {
+        [ELEMENTS, ELEMENTS + 4 * len, ELEMENTS + 4 * capacity]
     }
 
     fn layout() -> ForeignVectorLayout {
@@ -590,237 +370,194 @@ mod tests {
 
     #[test]
     fn scoped_construction_and_indexed_reads_are_bounded() {
-        let elements = [10_u32, 20, 30];
-        let begin = elements.as_ptr() as usize;
-        let metadata = [begin, begin + size_of::<u32>() * elements.len(), begin + 16];
-        let layout = layout();
-        let memory = StableMemory(vec![
-            region(&metadata, Access::READ),
-            region(&elements, Access::READ),
-        ]);
-        let vector = Address::new(metadata.as_ptr() as usize);
-        unsafe {
-            super::super::with_direct_memory_scope(&memory, |scope| {
-                let span = ForeignSpan::from_scope(scope, vector, layout, Access::READ).unwrap();
-                assert_eq!(span.len(), 3);
-                assert_eq!(span.read_scoped::<u32, _>(scope, 2).unwrap(), 30);
-                assert!(matches!(
-                    span.read_scoped::<u32, _>(scope, 3),
-                    Err(ForeignSpanError::IndexOutOfBounds { .. })
-                ));
-                assert!(matches!(
-                    span.read_scoped::<u16, _>(scope, 0),
-                    Err(ForeignSpanError::ElementSizeMismatch { .. })
-                ));
-            })
-        }
+        let memory = vector(&words(3, 4), &[10, 20, 30], Access::READ);
+        scoped(&memory, |scope| {
+            let span = ForeignSpan::from_scope(scope, VECTOR, layout(), Access::READ).unwrap();
+            assert_eq!(span.len(), 3);
+            assert_eq!(span.byte_len(), 12);
+            assert_eq!(span.read_scoped::<u32, _>(scope, 2).unwrap(), 30);
+            assert!(matches!(
+                span.read_scoped::<u32, _>(scope, 3),
+                Err(ForeignSpanError::IndexOutOfBounds { index: 3, len: 3 })
+            ));
+            assert!(matches!(
+                span.read_scoped::<u16, _>(scope, 0),
+                Err(ForeignSpanError::ElementSizeMismatch { .. })
+            ));
+        });
     }
 
     #[test]
     fn empty_policy_and_null_combinations_are_explicit() {
-        let metadata = [0_usize; 3];
-        let memory = StableMemory(vec![region(&metadata, Access::READ)]);
-        let vector = Address::new(metadata.as_ptr() as usize);
-        let mut layout = layout();
-        unsafe {
-            super::super::with_direct_memory_scope(&memory, |scope| {
-                let span = ForeignSpan::from_scope(scope, vector, layout, Access::READ).unwrap();
-                assert!(span.is_empty());
-                layout.empty_policy = EmptySpanPolicy::RequireNonNull;
-                assert!(matches!(
-                    ForeignSpan::from_scope(scope, vector, layout, Access::READ),
-                    Err(ForeignSpanError::EmptyPolicyViolation { .. })
-                ));
-            })
-        }
+        let memory = vector(&[0; 3], &[], Access::READ);
+        assert!(span_from(&memory, layout(), Access::READ)
+            .unwrap()
+            .is_empty());
 
-        let mixed = [0_usize, 4, 4];
-        let mixed_memory = StableMemory(vec![region(&mixed, Access::READ)]);
-        let mixed_vector = Address::new(mixed.as_ptr() as usize);
-        layout.empty_policy = EmptySpanPolicy::AllowNullOrNonNull;
-        let error = span_from(&mixed_memory, mixed_vector, layout, Access::READ);
-        assert!(matches!(error, Err(ForeignSpanError::MixedNullMetadata)));
+        let mut require_non_null = layout();
+        require_non_null.empty_policy = EmptySpanPolicy::RequireNonNull;
+        assert!(matches!(
+            span_from(&memory, require_non_null, Access::READ),
+            Err(ForeignSpanError::EmptyPolicyViolation { .. })
+        ));
+
+        let mixed = vector(&[0, 4, 4], &[], Access::READ);
+        assert_eq!(
+            span_from(&mixed, layout(), Access::READ),
+            Err(ForeignSpanError::MixedNullMetadata)
+        );
     }
 
     #[test]
     fn non_null_empty_encodings_follow_the_selected_policy() {
-        let element = 9_u32;
-        let pointer = &element as *const u32 as usize;
-        let metadata = [pointer, pointer, pointer];
-        let memory = StableMemory(vec![region(&metadata, Access::READ)]);
-        let vector = Address::new(metadata.as_ptr() as usize);
-
+        let memory = vector(&words(0, 0), &[], Access::READ);
         for policy in [
             EmptySpanPolicy::AllowNullOrNonNull,
             EmptySpanPolicy::RequireNonNull,
         ] {
-            let mut requested = layout();
-            requested.empty_policy = policy;
-            let span = span_from(&memory, vector, requested, Access::READ).unwrap();
-            assert!(span.is_empty());
+            let requested = ForeignVectorLayout {
+                empty_policy: policy,
+                ..layout()
+            };
+            assert!(span_from(&memory, requested, Access::READ)
+                .unwrap()
+                .is_empty());
         }
 
-        let mut require_null = layout();
-        require_null.empty_policy = EmptySpanPolicy::RequireNull;
-        assert!(matches!(
-            span_from(&memory, vector, require_null, Access::READ),
+        let require_null = ForeignVectorLayout {
+            empty_policy: EmptySpanPolicy::RequireNull,
+            ..layout()
+        };
+        assert_eq!(
+            span_from(&memory, require_null, Access::READ),
             Err(ForeignSpanError::EmptyPolicyViolation {
                 policy: EmptySpanPolicy::RequireNull
             })
-        ));
+        );
 
-        let null_metadata_without_capacity = [0_usize; 2];
-        let memory = StableMemory(vec![region(&null_metadata_without_capacity, Access::READ)]);
-        let mut no_capacity = layout();
-        no_capacity.capacity_offset = None;
-        no_capacity.empty_policy = EmptySpanPolicy::RequireNull;
-        let span = span_from(
-            &memory,
-            Address::new(null_metadata_without_capacity.as_ptr() as usize),
-            no_capacity,
-            Access::READ,
-        )
-        .unwrap();
-        assert!(span.is_empty());
+        let no_capacity = ForeignVectorLayout {
+            capacity_offset: None,
+            ..require_null
+        };
+        let null_pair = vector(&[0; 2], &[], Access::READ);
+        assert!(span_from(&null_pair, no_capacity, Access::READ)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
-    fn ordering_divisibility_and_limits_are_rejected() {
-        let elements = [1_u32, 2];
-        let start = elements.as_ptr() as usize;
-        let mut layout = layout();
+    fn inconsistent_metadata_is_rejected() {
+        let start = Address::new(ELEMENTS);
+        let at = |offset: usize| Address::new(ELEMENTS + offset);
         let cases = [
-            ([start + 4, start, start + 8], "reversed"),
-            ([start, start + 3, start + 8], "indivisible"),
-            ([start, start + 8, start + 4], "capacity"),
+            (
+                [ELEMENTS + 4, ELEMENTS, ELEMENTS + 8],
+                ForeignSpanError::ReversedPointers {
+                    begin: at(4),
+                    end: start,
+                },
+            ),
+            (
+                [ELEMENTS, ELEMENTS + 3, ELEMENTS + 8],
+                ForeignSpanError::IndivisibleLength {
+                    bytes: 3,
+                    element_size: 4,
+                },
+            ),
+            (
+                [ELEMENTS, ELEMENTS + 8, ELEMENTS + 4],
+                ForeignSpanError::CapacityBeforeEnd {
+                    end: at(8),
+                    capacity: at(4),
+                },
+            ),
+            (
+                [ELEMENTS, ELEMENTS + 4, ELEMENTS + 6],
+                ForeignSpanError::IndivisibleCapacity {
+                    bytes: 6,
+                    element_size: 4,
+                },
+            ),
+            (
+                words(2, 5),
+                ForeignSpanError::ElementLimitExceeded {
+                    elements: 5,
+                    limit: 4,
+                },
+            ),
+            (
+                [ELEMENTS + 1, ELEMENTS + 5, ELEMENTS + 9],
+                ForeignSpanError::Memory(MemoryError::Misaligned {
+                    address: at(1),
+                    alignment: 4,
+                }),
+            ),
         ];
         for (metadata, expected) in cases {
-            let memory = StableMemory(vec![
-                region(&metadata, Access::READ),
-                region(&elements, Access::READ),
-            ]);
-            let result = span_from(
-                &memory,
-                Address::new(metadata.as_ptr() as usize),
-                layout,
-                Access::READ,
+            let memory = vector(&metadata, &[1, 2, 3], Access::READ);
+            assert_eq!(
+                span_from(&memory, layout(), Access::READ),
+                Err(expected),
+                "{metadata:x?}"
             );
-            match expected {
-                "reversed" => assert!(matches!(
-                    result,
-                    Err(ForeignSpanError::ReversedPointers { .. })
-                )),
-                "indivisible" => assert!(matches!(
-                    result,
-                    Err(ForeignSpanError::IndivisibleLength { .. })
-                )),
-                _ => assert!(matches!(
-                    result,
-                    Err(ForeignSpanError::CapacityBeforeEnd { .. })
-                )),
-            }
         }
 
-        layout.max_elements = 1;
-        let metadata = [start, start + 8, start + 8];
-        let memory = StableMemory(vec![
-            region(&metadata, Access::READ),
-            region(&elements, Access::READ),
-        ]);
-        let result = span_from(
-            &memory,
-            Address::new(metadata.as_ptr() as usize),
-            layout,
-            Access::READ,
+        let no_capacity = ForeignVectorLayout {
+            capacity_offset: None,
+            max_elements: 1,
+            ..layout()
+        };
+        let memory = vector(&words(2, 2), &[1, 2], Access::READ);
+        assert_eq!(
+            span_from(&memory, no_capacity, Access::READ),
+            Err(ForeignSpanError::ElementLimitExceeded {
+                elements: 2,
+                limit: 1
+            })
         );
-        assert!(matches!(
-            result,
-            Err(ForeignSpanError::ElementLimitExceeded { .. })
-        ));
     }
 
     #[test]
-    fn alignment_capacity_divisibility_and_byte_limits_are_rejected() {
-        let bytes = [0_u8; 16];
-        let start = bytes.as_ptr() as usize;
-
-        let misaligned = [start + 1, start + 5, start + 9];
-        let metadata_memory = StableMemory(vec![
-            region(&misaligned, Access::READ),
-            region(&bytes, Access::READ),
-        ]);
-        assert!(matches!(
-            span_from(
-                &metadata_memory,
-                Address::new(misaligned.as_ptr() as usize),
-                layout(),
-                Access::READ,
-            ),
-            Err(ForeignSpanError::Memory(MemoryError::Misaligned { .. }))
-        ));
-
-        let indivisible_capacity = [start, start + 4, start + 6];
-        let metadata_memory = StableMemory(vec![
-            region(&indivisible_capacity, Access::READ),
-            region(&bytes, Access::READ),
-        ]);
-        assert!(matches!(
-            span_from(
-                &metadata_memory,
-                Address::new(indivisible_capacity.as_ptr() as usize),
-                layout(),
-                Access::READ,
-            ),
-            Err(ForeignSpanError::IndivisibleCapacity { .. })
-        ));
-
-        let excessive = [1_usize, 1 + isize::MAX as usize + 1];
-        let mut byte_layout = layout();
-        byte_layout.capacity_offset = None;
-        byte_layout.element_size = 1;
-        byte_layout.element_alignment = 1;
-        byte_layout.max_elements = usize::MAX;
-        assert!(matches!(
-            span_from(
-                &StableMemory(vec![region(&excessive, Access::READ)]),
-                Address::new(excessive.as_ptr() as usize),
-                byte_layout,
-                Access::READ,
-            ),
-            Err(ForeignSpanError::ByteLengthExceeded { .. })
-        ));
+    fn invalid_layouts_are_rejected() {
+        let memory = vector(&words(1, 1), &[1], Access::READ);
+        let zero_size = ForeignVectorLayout {
+            element_size: 0,
+            ..layout()
+        };
+        assert_eq!(
+            span_from(&memory, zero_size, Access::READ),
+            Err(ForeignSpanError::ZeroElementSize)
+        );
+        let bad_alignment = ForeignVectorLayout {
+            element_alignment: 3,
+            ..layout()
+        };
+        assert_eq!(
+            span_from(&memory, bad_alignment, Access::READ),
+            Err(ForeignSpanError::Memory(MemoryError::InvalidAlignment {
+                alignment: 3
+            }))
+        );
     }
 
     #[test]
     fn complete_range_rejects_gaps_and_permission_changes() {
-        let elements = [10_u32, 20, 30];
-        let begin = elements.as_ptr() as usize;
-        let metadata = [begin, begin + 12, begin + 12];
-        let vector = Address::new(metadata.as_ptr() as usize);
+        let adjacent = vector(&words(3, 3), &[10], Access::READ);
+        map(&adjacent, ELEMENTS + 4, &[0; 8], Access::READ);
+        assert!(span_from(&adjacent, layout(), Access::READ).is_ok());
 
-        let adjacent = StableMemory(vec![
-            region(&metadata, Access::READ),
-            region_range(begin, 4, Access::READ),
-            region_range(begin + 4, 8, Access::READ),
-        ]);
-        assert!(span_from(&adjacent, vector, layout(), Access::READ).is_ok());
+        let gap = vector(&words(3, 3), &[10], Access::READ);
+        map(&gap, ELEMENTS + 8, &[0; 4], Access::READ);
+        assert_eq!(
+            span_from(&gap, layout(), Access::READ),
+            Err(ForeignSpanError::Memory(MemoryError::Unmapped {
+                address: Address::new(ELEMENTS + 4)
+            }))
+        );
 
-        let gap = StableMemory(vec![
-            region(&metadata, Access::READ),
-            region_range(begin, 4, Access::READ),
-            region_range(begin + 8, 4, Access::READ),
-        ]);
+        let read_only = vector(&words(3, 3), &[10, 20, 30], Access::READ);
         assert!(matches!(
-            span_from(&gap, vector, layout(), Access::READ),
-            Err(ForeignSpanError::Memory(MemoryError::Unmapped { .. }))
-        ));
-
-        let read_only = StableMemory(vec![
-            region(&metadata, Access::READ),
-            region(&elements, Access::READ),
-        ]);
-        assert!(matches!(
-            span_from(&read_only, vector, layout(), Access::READ | Access::WRITE),
+            span_from(&read_only, layout(), Access::READ | Access::WRITE),
             Err(ForeignSpanError::Memory(
                 MemoryError::PermissionDenied { .. }
             ))
@@ -829,50 +566,33 @@ mod tests {
 
     #[test]
     fn access_rechecks_mapping_after_construction() {
-        let elements = [10_u32, 20, 30];
-        let begin = elements.as_ptr() as usize;
-        let metadata = [begin, begin + 12, begin + 12];
-        let memory = DynamicMemory(RwLock::new(vec![
-            region(&metadata, Access::READ),
-            region(&elements, Access::READ),
-        ]));
-        unsafe {
-            super::super::with_direct_memory_scope(&memory, |scope| {
-                let span = ForeignSpan::from_scope(
-                    scope,
-                    Address::new(metadata.as_ptr() as usize),
-                    layout(),
-                    Access::READ,
-                )
+        let memory = vector(&words(3, 3), &[10, 20, 30], Access::READ);
+        scoped(&memory, |scope| {
+            let span = ForeignSpan::from_scope(scope, VECTOR, layout(), Access::READ).unwrap();
+            memory
+                .set_access(Address::new(ELEMENTS), Access::empty())
                 .unwrap();
-                memory.0.write().unwrap()[1].access = Access::empty();
-                assert!(matches!(
-                    span.read_scoped::<u32, _>(scope, 0),
-                    Err(ForeignSpanError::Memory(
-                        MemoryError::PermissionDenied { .. }
-                    ))
-                ));
-            })
-        }
+            assert!(matches!(
+                span.read_scoped::<u32, _>(scope, 0),
+                Err(ForeignSpanError::Memory(
+                    MemoryError::PermissionDenied { .. }
+                ))
+            ));
+        });
     }
 
     #[test]
     fn write_access_and_exact_bulk_length_are_enforced() {
-        let mut elements = [10_u32, 20, 30];
-        let begin = elements.as_mut_ptr() as usize;
-        let metadata = [begin, begin + size_of::<u32>() * elements.len(), begin + 16];
-        let layout = layout();
-        let memory = StableMemory(vec![
-            region(&metadata, Access::READ),
-            region(&elements, Access::READ | Access::WRITE),
-        ]);
-        let span = span_from(
-            &memory,
-            Address::new(metadata.as_ptr() as usize),
-            layout,
-            Access::READ | Access::WRITE,
-        )
-        .unwrap();
+        let memory = vector(&words(3, 4), &[10, 20, 30], Access::READ | Access::WRITE);
+        let read_only = span_from(&memory, layout(), Access::READ).unwrap();
+        assert!(matches!(
+            scoped(&memory, |scope| unsafe {
+                read_only.write_all_scoped(scope, &[0; 12])
+            }),
+            Err(ForeignSpanError::AccessNotValidated { .. })
+        ));
+
+        let span = span_from(&memory, layout(), Access::READ | Access::WRITE).unwrap();
         assert!(matches!(
             scoped(&memory, |scope| unsafe {
                 span.write_all_scoped(scope, &[0; 4])
@@ -885,14 +605,14 @@ mod tests {
             span.write_all_scoped(scope, bytemuck::cast_slice(&replacement))
         })
         .unwrap();
-        assert_eq!(elements, replacement);
-
-        let partial = PartialWriteMemory {
-            inner: StableMemory(vec![region(&elements, Access::READ | Access::WRITE)]),
-            bytes_written: 5,
-        };
         assert_eq!(
-            scoped(&partial, |scope| unsafe {
+            memory.snapshot(Address::new(ELEMENTS), 12).unwrap(),
+            bytemuck::cast_slice::<u32, u8>(&replacement)
+        );
+
+        memory.partial_on(PlatformOperation::Write, 2, 5).unwrap();
+        assert_eq!(
+            scoped(&memory, |scope| unsafe {
                 span.write_all_scoped(scope, &[0; 12])
             }),
             Err(ForeignSpanError::Memory(MemoryError::PartialWrite {
@@ -904,15 +624,15 @@ mod tests {
 
     #[test]
     fn unreadable_metadata_identifies_the_field() {
-        let metadata = [0_usize; 3];
-        let memory = StableMemory(vec![region(&metadata, Access::empty())]);
+        let memory = FakeMemory::new();
+        map(
+            &memory,
+            VECTOR.get(),
+            &[0; 3 * size_of::<usize>()],
+            Access::empty(),
+        );
         assert!(matches!(
-            span_from(
-                &memory,
-                Address::new(metadata.as_ptr() as usize),
-                layout(),
-                Access::READ,
-            ),
+            span_from(&memory, layout(), Access::READ),
             Err(ForeignSpanError::Metadata {
                 field: "begin",
                 source: MemoryError::PermissionDenied { .. }

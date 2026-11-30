@@ -1,4 +1,4 @@
-//! macOS implementation of current-process memory access.
+//! macOS mapping queries for the current process.
 
 use std::mem::MaybeUninit;
 
@@ -12,8 +12,8 @@ use mach2::vm_region::{vm_region_basic_info_64, VM_REGION_BASIC_INFO_64};
 use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
 
 use super::{
-    Access, Address, AddressRange, DirectMemoryAccess, MemoryError, MemoryMap, MemoryRegion,
-    PlatformOperation, ProcessMemory, RegionKind, DEFAULT_MAX_REGIONS,
+    Access, Address, AddressRange, MemoryError, MemoryMap, MemoryRegion, PlatformOperation,
+    ProcessMemory, RegionKind,
 };
 
 /// Releases an object-name send right returned by `mach_vm_region`.
@@ -120,52 +120,16 @@ impl MemoryMap for ProcessMemory {
     }
 }
 
-impl DirectMemoryAccess for ProcessMemory {
-    unsafe fn read_bytes_into(
-        &self,
-        address: Address,
-        output: &mut [u8],
-    ) -> Result<(), MemoryError> {
-        let range = address.checked_range(output.len())?;
-        self.check_range(range, Access::READ, DEFAULT_MAX_REGIONS)?;
-        // SAFETY: the trait caller keeps the validated source range live and
-        // readable through this overlap-tolerant byte copy.
-        unsafe {
-            std::ptr::copy(
-                address.get() as *const u8,
-                output.as_mut_ptr(),
-                output.len(),
-            )
-        };
-        Ok(())
-    }
-
-    unsafe fn write_bytes_from(&self, address: Address, bytes: &[u8]) -> Result<(), MemoryError> {
-        let range = address.checked_range(bytes.len())?;
-        self.check_range(range, Access::WRITE, DEFAULT_MAX_REGIONS)?;
-        // SAFETY: the trait caller keeps the validated destination range live
-        // and writable and guarantees the semantic validity of the write.
-        unsafe { std::ptr::copy(bytes.as_ptr(), address.get() as *mut u8, bytes.len()) };
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn maps_and_reads_owned_memory() {
+    fn process_map_finds_a_stable_stack_allocation() {
         let value = 0x1122_3344_5566_7788_u64;
         let address = Address::new(&value as *const u64 as usize);
-        let memory = ProcessMemory::new();
-        let region = memory.region_containing(address).unwrap();
+        let region = ProcessMemory::new().region_containing(address).unwrap();
         assert!(region.range.contains(address));
         assert!(region.access.contains(Access::READ));
-
-        let mut copied = [0_u8; std::mem::size_of::<u64>()];
-        // SAFETY: `value` remains live and immutable throughout the copy.
-        unsafe { memory.read_bytes_into(address, &mut copied).unwrap() };
-        assert_eq!(u64::from_ne_bytes(copied), value);
     }
 }
