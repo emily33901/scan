@@ -32,7 +32,7 @@
       "plan": { "schema_version": 2, "result": "address", "steps": [
         {"add": {"offset": -1}}
       ] },
-      "expected": { "outcome": "error", "step": 0, "cause": "address_overflow" }
+      "expected": { "outcome": "error", "step": 0, "cause": "AddressOverflow" }
     },
     {
       "name": "u64 pointer read honors its offset",
@@ -52,7 +52,7 @@
       "plan": { "schema_version": 2, "result": "address", "steps": [
         {"read_pointer": {"offset": 0, "width": "u64"}}
       ] },
-      "expected": { "outcome": "error", "step": 0, "cause": "null_pointer" }
+      "expected": { "outcome": "error", "step": 0, "cause": "NullPointer" }
     },
     {
       "name": "pointer width must match target",
@@ -61,7 +61,27 @@
       "plan": { "schema_version": 2, "result": "address", "steps": [
         {"read_pointer": {"offset": 0, "width": "u32"}}
       ] },
-      "expected": { "outcome": "error", "step": 0, "cause": "pointer_width_mismatch" }
+      "expected": { "outcome": "error", "step": 0, "cause": "PointerWidthMismatch" }
+    },
+    {
+      "name": "x32 pointer read uses u32 little-endian",
+      "context": { "architecture": "x86_64", "pointer_width": "u32", "byte_order": "little" },
+      "raw_match": 4096,
+      "memory": [{ "address": 4096, "bytes": [52, 18, 0, 0] }],
+      "plan": { "schema_version": 2, "result": "address", "steps": [
+        {"read_pointer": {"offset": 0, "width": "u32"}}
+      ] },
+      "expected": { "outcome": "value", "kind": "address", "value": 4660 }
+    },
+    {
+      "name": "big-endian ilp32 pointer read",
+      "context": { "architecture": "aarch64", "pointer_width": "u32", "byte_order": "big" },
+      "raw_match": 4096,
+      "memory": [{ "address": 4096, "bytes": [0, 0, 18, 52] }],
+      "plan": { "schema_version": 2, "result": "address", "steps": [
+        {"read_pointer": {"offset": 0, "width": "u32"}}
+      ] },
+      "expected": { "outcome": "value", "kind": "address", "value": 4660 }
     },
     {
       "name": "all unsigned widths remain typed",
@@ -124,7 +144,7 @@
         {"read_unsigned": {"offset": 0, "width": "u8"}},
         {"add": {"offset": 1}}
       ] },
-      "expected": { "outcome": "error", "step": 1, "cause": "kind_mismatch" }
+      "expected": { "outcome": "error", "step": 1, "cause": "KindMismatch" }
     },
     {
       "name": "x86 rel32 negative displacement",
@@ -135,6 +155,16 @@
         {"x86_resolve_pc_relative": {"displacement_offset": 1, "instruction_length": 5}}
       ] },
       "expected": { "outcome": "value", "kind": "address", "value": 4091 }
+    },
+    {
+      "name": "x86 pc-relative origin includes trailing immediate",
+      "context": { "architecture": "x86_64", "pointer_width": "u64", "byte_order": "little" },
+      "raw_match": 4096,
+      "memory": [{ "address": 4096, "bytes": [131, 61, 240, 255, 255, 255, 1] }],
+      "plan": { "schema_version": 2, "result": "address", "steps": [
+        {"x86_resolve_pc_relative": {"displacement_offset": 2, "instruction_length": 7}}
+      ] },
+      "expected": { "outcome": "value", "kind": "address", "value": 4087 }
     },
     {
       "name": "x86 relative then pointer chain",
@@ -162,6 +192,14 @@
       "memory": [{ "address": 4096, "bytes": [15, 133, 246, 255, 255, 255] }],
       "plan": { "schema_version": 2, "result": "address", "steps": [{"x86_follow_direct_branch": {}}] },
       "expected": { "outcome": "value", "kind": "address", "value": 4092 }
+    },
+    {
+      "name": "x86 unsupported two-byte opcode",
+      "context": { "architecture": "x86_64", "pointer_width": "u64", "byte_order": "little" },
+      "raw_match": 4096,
+      "memory": [{ "address": 4096, "bytes": [15, 5] }],
+      "plan": { "schema_version": 2, "result": "address", "steps": [{"x86_follow_direct_branch": {}}] },
+      "expected": { "outcome": "error", "step": 0, "cause": "Instruction" }
     },
     {
       "name": "arm immediate preserves negative signed value",
@@ -220,14 +258,14 @@
       "context": { "architecture": "x86_64", "pointer_width": "u64", "byte_order": "big" },
       "raw_match": 4096,
       "plan": { "schema_version": 2, "result": "address", "steps": [] },
-      "expected": { "outcome": "error", "step": null, "cause": "unsupported_target_context" }
+      "expected": { "outcome": "error", "step": null, "cause": "UnsupportedTargetContext" }
     },
     {
       "name": "architecture mismatch is rejected at action",
       "context": { "architecture": "x86_64", "pointer_width": "u64", "byte_order": "little" },
       "raw_match": 4096,
       "plan": { "schema_version": 2, "result": "signed", "steps": [{"arm64_read_immediate": {}}] },
-      "expected": { "outcome": "error", "step": 0, "cause": "unsupported_architecture" }
+      "expected": { "outcome": "error", "step": 0, "cause": "UnsupportedArchitecture" }
     },
     {
       "name": "truncated memory is a checked read error",
@@ -235,7 +273,7 @@
       "raw_match": 4096,
       "memory": [{ "address": 4096, "bytes": [232, 0, 0] }],
       "plan": { "schema_version": 2, "result": "address", "steps": [{"x86_follow_direct_branch": {}}] },
-      "expected": { "outcome": "error", "step": 0, "cause": "memory" }
+      "expected": { "outcome": "error", "step": 0, "cause": "Memory" }
     },
     {
       "name": "terminal result kind is enforced",
@@ -243,7 +281,7 @@
       "raw_match": 4096,
       "memory": [{ "address": 4096, "bytes": [1] }],
       "plan": { "schema_version": 2, "result": "address", "steps": [{"read_unsigned": {"offset": 0, "width": "u8"}}] },
-      "expected": { "outcome": "error", "step": null, "cause": "kind_mismatch" }
+      "expected": { "outcome": "error", "step": null, "cause": "KindMismatch" }
     },
     {
       "name": "whole plan step limit",
@@ -251,7 +289,7 @@
       "raw_match": 4096,
       "limits": { "max_steps": 1 },
       "plan": { "schema_version": 2, "result": "address", "steps": [{"add": {"offset": 1}}, {"add": {"offset": 1}}] },
-      "expected": { "outcome": "error", "step": null, "cause": "step_limit_exceeded" }
+      "expected": { "outcome": "error", "step": null, "cause": "StepLimitExceeded" }
     },
     {
       "name": "whole plan instruction byte limit",
@@ -260,7 +298,7 @@
       "limits": { "max_instruction_bytes": 4 },
       "memory": [{ "address": 4096, "bytes": [232, 0, 0, 0, 0] }],
       "plan": { "schema_version": 2, "result": "address", "steps": [{"x86_follow_direct_branch": {}}] },
-      "expected": { "outcome": "error", "step": 0, "cause": "instruction_byte_limit_exceeded" }
+      "expected": { "outcome": "error", "step": 0, "cause": "InstructionByteLimitExceeded" }
     },
     {
       "name": "whole plan read byte limit",
@@ -269,7 +307,7 @@
       "limits": { "max_read_bytes": 3 },
       "memory": [{ "address": 4096, "bytes": [1, 2, 3, 4] }],
       "plan": { "schema_version": 2, "result": "unsigned", "steps": [{"read_unsigned": {"offset": 0, "width": "u32"}}] },
-      "expected": { "outcome": "error", "step": 0, "cause": "read_byte_limit_exceeded" }
+      "expected": { "outcome": "error", "step": 0, "cause": "ReadByteLimitExceeded" }
     },
     {
       "name": "whole plan read count limit",
@@ -278,7 +316,7 @@
       "limits": { "max_reads": 1 },
       "memory": [{ "address": 4096, "bytes": [0, 0, 0, 144, 0, 0, 0, 145] }],
       "plan": { "schema_version": 2, "result": "address", "steps": [{"arm64_resolve_page_offset": {"instruction_offset": 0}}] },
-      "expected": { "outcome": "error", "step": 0, "cause": "read_limit_exceeded" }
+      "expected": { "outcome": "error", "step": 0, "cause": "ReadLimitExceeded" }
     }
   ]
 }

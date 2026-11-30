@@ -380,6 +380,9 @@ pub trait PlanMemory {
     }
 }
 
+/// Per-evaluation bounds. Deserializing fills omitted fields from [`Default`].
+#[cfg_attr(feature = "serde", derive(serde::Deserialize))]
+#[cfg_attr(feature = "serde", serde(default, deny_unknown_fields))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Limits {
     pub max_steps: usize,
@@ -898,62 +901,24 @@ mod tests {
     use super::*;
 
     const BASE: u64 = 0x1000;
+    /// The test module spans `BASE..MODULE_END`; its code section is the first
+    /// `CODE_LEN` bytes.
+    const MODULE_END: u64 = BASE + 0x100;
+    const CODE_LEN: u64 = 0x10;
 
     #[derive(Clone, Copy, Debug, Error)]
     #[error("address is outside test memory")]
     struct TestMemoryError;
 
-    struct TestMemory(Vec<u8>);
-
-    /// The test module spans `BASE..MODULE_END`; its code section is the first
-    /// `CODE_LEN` bytes. Only bytes backed by the memory vector are readable.
-    const MODULE_END: u64 = BASE + 0x100;
-    const CODE_LEN: u64 = 0x10;
-
-    impl PlanMemory for TestMemory {
-        type Error = TestMemoryError;
-
-        fn has_permission(&self, range: Range<u64>, permission: Permission) -> Option<bool> {
-            let granted = match permission {
-                Permission::Read => BASE..BASE + self.0.len() as u64,
-                Permission::Execute => BASE..BASE + CODE_LEN,
-                Permission::Write => 0..0,
-            };
-            Some(range.start >= granted.start && range.end <= granted.end)
-        }
-
-        fn module_contains(&self, address: u64) -> Option<bool> {
-            Some((BASE..MODULE_END).contains(&address))
-        }
-
-        fn code_section(&self) -> Option<Range<u64>> {
-            Some(BASE..BASE + CODE_LEN)
-        }
-
-        fn read_exact(
-            &self,
-            target_address: u64,
-            _purpose: ReadPurpose,
-            destination: &mut [u8],
-        ) -> Result<(), Self::Error> {
-            let offset = target_address
-                .checked_sub(BASE)
-                .and_then(|offset| usize::try_from(offset).ok())
-                .ok_or(TestMemoryError)?;
-            let end = offset
-                .checked_add(destination.len())
-                .ok_or(TestMemoryError)?;
-            destination.copy_from_slice(self.0.get(offset..end).ok_or(TestMemoryError)?);
-            Ok(())
-        }
-    }
-
-    struct TrackingMemory {
-        inner: TestMemory,
+    /// `bytes` mapped readable at `BASE`, with the code section executable and
+    /// nothing writable. Fact queries are answered only when `facts` is set.
+    struct TestMemory {
+        bytes: Vec<u8>,
+        facts: bool,
         purposes: RefCell<Vec<ReadPurpose>>,
     }
 
-    impl PlanMemory for TrackingMemory {
+    impl PlanMemory for TestMemory {
         type Error = TestMemoryError;
 
         fn read_exact(
@@ -962,10 +927,55 @@ mod tests {
             purpose: ReadPurpose,
             destination: &mut [u8],
         ) -> Result<(), Self::Error> {
-            self.inner
-                .read_exact(target_address, purpose, destination)?;
+            let start = target_address
+                .checked_sub(BASE)
+                .and_then(|offset| usize::try_from(offset).ok())
+                .ok_or(TestMemoryError)?;
+            let source = start
+                .checked_add(destination.len())
+                .and_then(|end| self.bytes.get(start..end))
+                .ok_or(TestMemoryError)?;
+            destination.copy_from_slice(source);
             self.purposes.borrow_mut().push(purpose);
             Ok(())
+        }
+
+        fn has_permission(&self, range: Range<u64>, permission: Permission) -> Option<bool> {
+            let granted = match permission {
+                Permission::Read => BASE..BASE + self.bytes.len() as u64,
+                Permission::Execute => BASE..BASE + CODE_LEN,
+                Permission::Write => 0..0,
+            };
+            self.facts
+                .then_some(range.start >= granted.start && range.end <= granted.end)
+        }
+
+        fn module_contains(&self, address: u64) -> Option<bool> {
+            self.facts.then(|| (BASE..MODULE_END).contains(&address))
+        }
+
+        fn code_section(&self) -> Option<Range<u64>> {
+            self.facts.then_some(BASE..BASE + CODE_LEN)
+        }
+    }
+
+    /// Everything an evaluation runs against but the plan and start address.
+    struct Fixture {
+        memory: TestMemory,
+        context: TargetContext,
+        limits: Limits,
+    }
+
+    /// An x86-64 fixture over `bytes`; override fields with struct update syntax.
+    fn fixture(bytes: &[u8]) -> Fixture {
+        Fixture {
+            memory: TestMemory {
+                bytes: bytes.to_vec(),
+                facts: true,
+                purposes: RefCell::default(),
+            },
+            context: context(TargetArchitecture::X86_64),
+            limits: Limits::default(),
         }
     }
 
@@ -977,16 +987,58 @@ mod tests {
         }
     }
 
+    impl Fixture {
+        fn run(
+            &self,
+            result: ValueKind,
+            steps: Vec<Step>,
+        ) -> Result<Value, EvaluationError<TestMemoryError>> {
+            self.run_at(BASE, result, steps)
+        }
+
+        fn run_at(
+            &self,
+            start: u64,
+            result: ValueKind,
+            steps: Vec<Step>,
+        ) -> Result<Value, EvaluationError<TestMemoryError>> {
+            Plan::new(result, steps).evaluate(&self.memory, start, self.context, self.limits)
+        }
+
+        fn check(
+            &self,
+            start: u64,
+            assertion: Assertion,
+        ) -> Result<Value, EvaluationErrorCause<TestMemoryError>> {
+            self.run_at(start, ValueKind::Address, vec![Step::Assert(assertion)])
+                .map_err(|error| error.cause)
+        }
+
+        /// Whether `assertion` holds at `start`; panics if it cannot be evaluated.
+        fn holds(&self, start: u64, assertion: Assertion) -> bool {
+            match self.check(start, assertion) {
+                Ok(_) => true,
+                Err(EvaluationErrorCause::AssertionFailed { .. }) => false,
+                Err(other) => panic!("assertion could not be evaluated: {other}"),
+            }
+        }
+    }
+
     #[test]
     fn inline_assertion_observes_current_value_before_next_step() {
+        let fixture = fixture(&[]);
         let check = Step::Assert(Assertion::ModuleRange);
         let add = Step::Add { offset: -1 };
-        let run = |steps| run(&[], TargetArchitecture::X86_64, ValueKind::Address, steps);
         assert_eq!(
-            run(vec![check.clone(), add.clone()]).unwrap(),
+            fixture
+                .run(ValueKind::Address, vec![check.clone(), add.clone()])
+                .unwrap(),
             Value::Address(BASE - 1)
         );
-        let error = run(vec![add, check]).unwrap_err();
+
+        let error = fixture
+            .run(ValueKind::Address, vec![add, check])
+            .unwrap_err();
         assert_eq!(error.step, Some((1, "assert")));
         assert_eq!(
             error.to_string(),
@@ -1001,55 +1053,17 @@ mod tests {
         ));
     }
 
-    fn assert_at(
-        bytes: &[u8],
-        architecture: TargetArchitecture,
-        start: u64,
-        assertion: Assertion,
-    ) -> Result<Value, EvaluationErrorCause<TestMemoryError>> {
-        Plan::new(ValueKind::Address, vec![Step::Assert(assertion)])
-            .evaluate(
-                &TestMemory(bytes.to_vec()),
-                start,
-                context(architecture),
-                Limits::default(),
-            )
-            .map_err(|error| error.cause)
-    }
-
-    fn holds(result: Result<Value, EvaluationErrorCause<TestMemoryError>>) -> bool {
-        match result {
-            Ok(_) => true,
-            Err(EvaluationErrorCause::AssertionFailed { .. } | EvaluationErrorCause::Memory(_)) => {
-                false
-            }
-            Err(other) => panic!("assertion could not be evaluated: {other}"),
-        }
-    }
-
     #[test]
     fn value_assertions_need_no_backend_facts() {
-        let memory = TrackingMemory {
-            inner: TestMemory(vec![]),
-            purposes: RefCell::new(Vec::new()),
-        };
-        let evaluate = |start, assertion| {
-            Plan::new(ValueKind::Address, vec![Step::Assert(assertion)]).evaluate(
-                &memory,
-                start,
-                context(TargetArchitecture::X86_64),
-                Limits::default(),
-            )
-        };
-        assert!(evaluate(0x1008, Assertion::Aligned(8)).is_ok());
-        assert!(evaluate(0x1004, Assertion::Aligned(8)).is_err());
-        assert!(evaluate(0x1004, Assertion::Aligned(3)).is_err());
-        assert!(evaluate(5, Assertion::IntegerRange { min: 0, max: 5 }).is_ok());
-        assert!(evaluate(6, Assertion::IntegerRange { min: 0, max: 5 }).is_err());
+        let mut fixture = fixture(&[0xf8]);
+        fixture.memory.facts = false;
+        assert!(fixture.holds(0x1008, Assertion::Aligned(8)));
+        assert!(!fixture.holds(0x1004, Assertion::Aligned(8)));
+        assert!(!fixture.holds(0x1004, Assertion::Aligned(3)));
+        assert!(fixture.holds(5, Assertion::IntegerRange { min: 0, max: 5 }));
+        assert!(!fixture.holds(6, Assertion::IntegerRange { min: 0, max: 5 }));
 
-        let signed = run(
-            &[0xf8],
-            TargetArchitecture::X86_64,
+        let signed = fixture.run(
             ValueKind::Signed,
             vec![
                 Step::ReadSigned {
@@ -1062,168 +1076,105 @@ mod tests {
         );
         assert_eq!(signed.unwrap(), Value::Signed(-8));
 
-        let unsupported = evaluate(BASE, Assertion::InCodeSection).unwrap_err();
-        assert!(matches!(
-            unsupported.cause,
-            EvaluationErrorCause::UnsupportedAssertion
-        ));
+        for assertion in [
+            Assertion::Readable(1),
+            Assertion::ModuleRange,
+            Assertion::InCodeSection,
+        ] {
+            assert!(matches!(
+                fixture.check(BASE, assertion),
+                Err(EvaluationErrorCause::UnsupportedAssertion)
+            ));
+        }
     }
 
     #[test]
     fn address_assertions_reject_scalar_values() {
-        let error = run(
-            &[1],
-            TargetArchitecture::X86_64,
-            ValueKind::Unsigned,
-            vec![
-                Step::ReadUnsigned {
-                    offset: 0,
-                    width: IntegerWidth::U8,
-                },
-                Step::Assert(Assertion::InCodeSection),
-            ],
-        )
-        .unwrap_err();
+        let error = fixture(&[1])
+            .run(
+                ValueKind::Unsigned,
+                vec![
+                    Step::ReadUnsigned {
+                        offset: 0,
+                        width: IntegerWidth::U8,
+                    },
+                    Step::Assert(Assertion::InCodeSection),
+                ],
+            )
+            .unwrap_err();
         assert!(matches!(
             error.cause,
             EvaluationErrorCause::KindMismatch {
                 expected: ValueKind::Address,
-                actual: ValueKind::Unsigned
+                actual: ValueKind::Unsigned,
             }
         ));
     }
 
     #[test]
     fn module_and_section_assertions_use_backend_ranges() {
-        let x86 = TargetArchitecture::X86_64;
-        assert!(holds(assert_at(&[], x86, BASE, Assertion::InCodeSection)));
-        assert!(!holds(assert_at(
-            &[],
-            x86,
-            BASE + CODE_LEN,
-            Assertion::InCodeSection
-        )));
-        assert!(holds(assert_at(
-            &[],
-            x86,
-            BASE + CODE_LEN,
-            Assertion::ModuleRange
-        )));
-        assert!(!holds(assert_at(
-            &[],
-            x86,
-            MODULE_END,
-            Assertion::ModuleRange
-        )));
+        let fixture = fixture(&[]);
+        assert!(fixture.holds(BASE, Assertion::InCodeSection));
+        assert!(!fixture.holds(BASE + CODE_LEN, Assertion::InCodeSection));
+        assert!(fixture.holds(BASE + CODE_LEN, Assertion::ModuleRange));
+        assert!(!fixture.holds(MODULE_END, Assertion::ModuleRange));
     }
 
     #[test]
     fn permission_assertions_cover_the_whole_range() {
-        let x86 = TargetArchitecture::X86_64;
-        assert!(holds(assert_at(&[0; 8], x86, BASE, Assertion::Readable(8))));
-        assert!(!holds(assert_at(
-            &[0; 8],
-            x86,
-            BASE,
-            Assertion::Readable(9)
-        )));
-        assert!(!holds(assert_at(
-            &[0; 8],
-            x86,
-            BASE,
-            Assertion::Writable(1)
-        )));
-        assert!(holds(assert_at(&[], x86, BASE + 1, Assertion::Executable)));
-        assert!(!holds(assert_at(
-            &[],
-            x86,
-            BASE + CODE_LEN,
-            Assertion::Executable
-        )));
-
-        let overflow = assert_at(&[], x86, u64::MAX, Assertion::Readable(2)).unwrap_err();
-        assert!(matches!(overflow, EvaluationErrorCause::AddressOverflow));
+        let fixture = fixture(&[0; 8]);
+        assert!(fixture.holds(BASE, Assertion::Readable(8)));
+        assert!(!fixture.holds(BASE, Assertion::Readable(9)));
+        assert!(!fixture.holds(BASE, Assertion::Writable(1)));
+        assert!(fixture.holds(BASE + 1, Assertion::Executable));
+        assert!(!fixture.holds(BASE + CODE_LEN, Assertion::Executable));
+        assert!(matches!(
+            fixture.check(u64::MAX, Assertion::Readable(2)),
+            Err(EvaluationErrorCause::AddressOverflow)
+        ));
     }
 
     #[test]
     fn instruction_assertions_follow_target_architecture() {
-        let arm = TargetArchitecture::Aarch64;
-        assert!(holds(assert_at(&[], arm, BASE + 4, Assertion::Executable)));
-        assert!(!holds(assert_at(&[], arm, BASE + 2, Assertion::Executable)));
-        assert!(holds(assert_at(
-            &[],
-            arm,
-            BASE + 4,
-            Assertion::InstructionBoundary
-        )));
-        assert!(!holds(assert_at(
-            &[],
-            arm,
-            BASE + 2,
-            Assertion::InstructionBoundary
-        )));
-        assert!(!holds(assert_at(
-            &[],
-            arm,
-            BASE + CODE_LEN,
-            Assertion::InstructionBoundary
-        )));
+        let arm = Fixture {
+            context: context(TargetArchitecture::Aarch64),
+            ..fixture(&[])
+        };
+        assert!(arm.holds(BASE + 4, Assertion::Executable));
+        assert!(!arm.holds(BASE + 2, Assertion::Executable));
+        assert!(arm.holds(BASE + 4, Assertion::InstructionBoundary));
+        assert!(!arm.holds(BASE + 2, Assertion::InstructionBoundary));
+        assert!(!arm.holds(BASE + CODE_LEN, Assertion::InstructionBoundary));
 
-        let x86 = assert_at(
-            &[],
-            TargetArchitecture::X86_64,
-            BASE,
-            Assertion::InstructionBoundary,
-        );
         assert!(matches!(
-            x86.unwrap_err(),
-            EvaluationErrorCause::UnsupportedAssertion
+            fixture(&[]).check(BASE, Assertion::InstructionBoundary),
+            Err(EvaluationErrorCause::UnsupportedAssertion)
         ));
     }
 
     #[test]
     fn string_assertions_compare_terminated_encodings() {
-        let x86 = TargetArchitecture::X86_64;
         let utf8 = |value: &str| Assertion::StringValue {
             value: value.to_owned(),
             encoding: StringEncoding::Utf8,
         };
-        assert!(holds(assert_at(b"Live\0", x86, BASE, utf8("Live"))));
-        assert!(!holds(assert_at(b"Live 12\0", x86, BASE, utf8("Live"))));
-        assert!(!holds(assert_at(b"Live", x86, BASE, utf8("Live"))));
+        assert!(fixture(b"Live\0").holds(BASE, utf8("Live")));
+        assert!(!fixture(b"Live 12\0").holds(BASE, utf8("Live")));
+        assert!(matches!(
+            fixture(b"Live").check(BASE, utf8("Live")),
+            Err(EvaluationErrorCause::Memory(TestMemoryError))
+        ));
 
         let utf16: Vec<u8> = "Live\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
         let assertion = Assertion::StringValue {
             value: "Live".to_owned(),
             encoding: StringEncoding::Utf16Le,
         };
-        assert!(holds(assert_at(&utf16, x86, BASE, assertion)));
-    }
-
-    fn run(
-        bytes: &[u8],
-        architecture: TargetArchitecture,
-        result: ValueKind,
-        steps: Vec<Step>,
-    ) -> Result<Value, EvaluationError<TestMemoryError>> {
-        Plan::new(result, steps).evaluate(
-            &TestMemory(bytes.to_vec()),
-            BASE,
-            context(architecture),
-            Limits::default(),
-        )
+        assert!(fixture(&utf16).holds(BASE, assertion));
     }
 
     #[test]
-    fn empty_plan_returns_start_address() {
-        assert_eq!(
-            run(&[], TargetArchitecture::X86_64, ValueKind::Address, vec![]).unwrap(),
-            Value::Address(BASE)
-        );
-    }
-
-    #[test]
-    fn signed_reads_preserve_width_endianness_and_offsets() {
+    fn signed_reads_preserve_width_byte_order_and_offsets() {
         for (width, little) in [
             (SignedIntegerWidth::I8, vec![0x80]),
             (SignedIntegerWidth::I16, (-128_i16).to_le_bytes().to_vec()),
@@ -1236,114 +1187,74 @@ mod tests {
                     bytes.reverse();
                 }
                 bytes.insert(0, 0x90);
-                let memory = TrackingMemory {
-                    inner: TestMemory(bytes),
-                    purposes: RefCell::new(Vec::new()),
+                let fixture = Fixture {
+                    context: TargetContext {
+                        byte_order,
+                        ..context(TargetArchitecture::Aarch64)
+                    },
+                    ..fixture(&bytes)
                 };
-                let plan = Plan::new(
+                let value = fixture.run_at(
+                    BASE + 2,
                     ValueKind::Signed,
                     vec![Step::ReadSigned { offset: -1, width }],
                 );
-                assert_eq!(
-                    plan.evaluate(
-                        &memory,
-                        BASE + 2,
-                        TargetContext {
-                            byte_order,
-                            ..context(TargetArchitecture::Aarch64)
-                        },
-                        Limits::default()
-                    )
-                    .unwrap(),
-                    Value::Signed(-128)
-                );
-                assert_eq!(*memory.purposes.borrow(), [ReadPurpose::Signed]);
+                assert_eq!(value.unwrap(), Value::Signed(-128));
+                assert_eq!(*fixture.memory.purposes.borrow(), [ReadPurpose::Signed]);
             }
         }
+
         for value in [i64::MIN, i64::MAX, 0, 1] {
+            let read = Step::ReadSigned {
+                offset: 0,
+                width: SignedIntegerWidth::I64,
+            };
             assert_eq!(
-                run(
-                    &value.to_le_bytes(),
-                    TargetArchitecture::X86_64,
-                    ValueKind::Signed,
-                    vec![Step::ReadSigned {
-                        offset: 0,
-                        width: SignedIntegerWidth::I64
-                    }]
-                )
-                .unwrap(),
+                fixture(&value.to_le_bytes())
+                    .run(ValueKind::Signed, vec![read])
+                    .unwrap(),
                 Value::Signed(value)
             );
         }
     }
 
     #[test]
-    fn pc_relative_origin_includes_trailing_immediate() {
-        // cmp dword ptr [rip-16], 1: displacement ends at byte 6, instruction at 7.
-        let bytes = [0x83, 0x3d, 0xf0, 0xff, 0xff, 0xff, 0x01];
-        assert_eq!(
-            run(
-                &bytes,
-                TargetArchitecture::X86_64,
-                ValueKind::Address,
-                vec![Step::X86ResolvePcRelative {
-                    displacement_offset: 2,
-                    instruction_length: 7
-                }]
-            )
-            .unwrap(),
-            Value::Address(BASE - 9)
-        );
-    }
-
-    #[test]
     fn rejects_invalid_pc_relative_fields_before_reading() {
+        let resolve = |displacement_offset, instruction_length| Step::X86ResolvePcRelative {
+            displacement_offset,
+            instruction_length,
+        };
+        let fixture = fixture(&[0; 16]);
         for (displacement_offset, instruction_length) in [(0, 0), (0, 16), (3, 6), (u64::MAX, 7)] {
-            let error = run(
-                &[],
-                TargetArchitecture::X86_64,
-                ValueKind::Address,
-                vec![Step::X86ResolvePcRelative {
-                    displacement_offset,
-                    instruction_length,
-                }],
-            )
-            .unwrap_err();
+            let error = fixture
+                .run(
+                    ValueKind::Address,
+                    vec![resolve(displacement_offset, instruction_length)],
+                )
+                .unwrap_err();
             assert_eq!(error.step, Some((0, "x86_resolve_pc_relative")));
             assert!(matches!(
                 error.cause,
                 EvaluationErrorCause::InvalidPcRelativeField { .. }
             ));
         }
-        let error = run(
-            &[],
-            TargetArchitecture::Aarch64,
-            ValueKind::Address,
-            vec![Step::X86ResolvePcRelative {
-                displacement_offset: 2,
-                instruction_length: 7,
-            }],
-        )
-        .unwrap_err();
+        assert!(fixture.memory.purposes.borrow().is_empty());
+
+        let arm = Fixture {
+            context: context(TargetArchitecture::Aarch64),
+            ..fixture
+        };
+        let error = arm
+            .run(ValueKind::Address, vec![resolve(2, 7)])
+            .unwrap_err();
         assert!(matches!(
             error.cause,
             EvaluationErrorCause::UnsupportedArchitecture { .. }
         ));
-        let error = run(
-            &[0; 5],
-            TargetArchitecture::X86_64,
-            ValueKind::Address,
-            vec![Step::X86ResolvePcRelative {
-                displacement_offset: 2,
-                instruction_length: 7,
-            }],
-        )
-        .unwrap_err();
-        assert!(matches!(error.cause, EvaluationErrorCause::Memory(_)));
     }
 
     #[test]
-    fn new_steps_check_address_arithmetic_and_value_kinds() {
+    fn address_arithmetic_is_checked() {
         for (start, step) in [
             (
                 0,
@@ -1360,6 +1271,13 @@ mod tests {
                 },
             ),
             (
+                u64::MAX,
+                Step::ReadUnsigned {
+                    offset: 0,
+                    width: IntegerWidth::U16,
+                },
+            ),
+            (
                 u64::MAX - 3,
                 Step::X86ResolvePcRelative {
                     displacement_offset: 0,
@@ -1367,151 +1285,114 @@ mod tests {
                 },
             ),
         ] {
-            let error = Plan::new(ValueKind::Address, vec![step])
-                .evaluate(
-                    &TestMemory(vec![]),
-                    start,
-                    context(TargetArchitecture::X86_64),
-                    Limits::default(),
-                )
+            let error = fixture(&[])
+                .run_at(start, ValueKind::Address, vec![step])
                 .unwrap_err();
             assert!(matches!(error.cause, EvaluationErrorCause::AddressOverflow));
         }
-        let error = run(
-            &i32::MIN.to_le_bytes(),
-            TargetArchitecture::X86_64,
-            ValueKind::Address,
-            vec![Step::X86ResolvePcRelative {
-                displacement_offset: 0,
-                instruction_length: 4,
-            }],
-        )
-        .unwrap_err();
-        assert!(matches!(error.cause, EvaluationErrorCause::AddressOverflow));
-        let read = Step::ReadSigned {
-            offset: 0,
-            width: SignedIntegerWidth::I8,
-        };
-        let error = run(
-            &[0xff],
-            TargetArchitecture::X86_64,
-            ValueKind::Signed,
-            vec![read.clone(), Step::Add { offset: 1 }],
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error.cause,
-            EvaluationErrorCause::KindMismatch {
-                expected: ValueKind::Address,
-                actual: ValueKind::Signed
-            }
-        ));
-        let error = run(
-            &[0xff],
-            TargetArchitecture::X86_64,
-            ValueKind::Unsigned,
-            vec![read],
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error.cause,
-            EvaluationErrorCause::KindMismatch {
-                actual: ValueKind::Signed,
-                ..
-            }
-        ));
-    }
 
-    #[test]
-    fn new_steps_obey_read_budgets() {
-        for step in [
-            Step::ReadSigned {
-                offset: 0,
-                width: SignedIntegerWidth::I32,
-            },
-            Step::X86ResolvePcRelative {
-                displacement_offset: 0,
-                instruction_length: 4,
-            },
-        ] {
-            for limits in [
-                Limits {
-                    max_reads: 0,
-                    ..Limits::default()
-                },
-                Limits {
-                    max_read_bytes: 3,
-                    ..Limits::default()
-                },
-            ] {
-                let error = run_with_limits(&[0; 4], vec![step.clone()], limits).unwrap_err();
-                assert!(matches!(
-                    error.cause,
-                    EvaluationErrorCause::ReadLimitExceeded { .. }
-                        | EvaluationErrorCause::ReadByteLimitExceeded { .. }
-                ));
-            }
-        }
-        let error = run_with_limits(
-            &[0; 4],
-            vec![Step::X86ResolvePcRelative {
-                displacement_offset: 0,
-                instruction_length: 4,
-            }],
-            Limits {
-                max_instruction_bytes: 3,
-                ..Limits::default()
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(
-            error.cause,
-            EvaluationErrorCause::InstructionByteLimitExceeded { .. }
-        ));
-    }
-
-    #[cfg(feature = "serde")]
-    #[test]
-    fn one_key_toml_steps_round_trip_and_evaluate() {
-        let source = r#"schema_version = 2
-result = "address"
-steps = [
-    { x86_resolve_pc_relative = { displacement_offset = 2, instruction_length = 7 } },
-    { add = { offset = 0 } },
-]
-"#;
-        let plan: Plan = toml::from_str(source).unwrap();
-        assert_eq!(
-            plan.evaluate(
-                &TestMemory(vec![0x83, 0x3d, 0xf0, 0xff, 0xff, 0xff, 1]),
-                BASE,
-                context(TargetArchitecture::X86_64),
-                Limits::default()
-            )
-            .unwrap(),
-            Value::Address(BASE - 9)
-        );
-        for plan in [
-            Plan::new(
-                ValueKind::Signed,
-                vec![Step::ReadSigned {
-                    offset: -1,
-                    width: SignedIntegerWidth::I8,
-                }],
-            ),
-            Plan::new(
+        let error = fixture(&i32::MIN.to_le_bytes())
+            .run(
                 ValueKind::Address,
                 vec![Step::X86ResolvePcRelative {
-                    displacement_offset: 2,
-                    instruction_length: 7,
+                    displacement_offset: 0,
+                    instruction_length: 4,
                 }],
-            ),
-        ] {
-            let encoded = toml::to_string(&plan).unwrap();
-            assert_eq!(toml::from_str::<Plan>(&encoded).unwrap(), plan);
-            let encoded = serde_json::to_string(&plan).unwrap();
-            assert_eq!(serde_json::from_str::<Plan>(&encoded).unwrap(), plan);
+            )
+            .unwrap_err();
+        assert!(matches!(error.cause, EvaluationErrorCause::AddressOverflow));
+    }
+
+    #[test]
+    fn every_read_kind_is_charged_to_the_budgets() {
+        let pc_relative = Step::X86ResolvePcRelative {
+            displacement_offset: 0,
+            instruction_length: 4,
+        };
+        let signed = Step::ReadSigned {
+            offset: 0,
+            width: SignedIntegerWidth::I32,
+        };
+        let run = |limits, step| {
+            Fixture {
+                limits,
+                ..fixture(&[0; 4])
+            }
+            .run(ValueKind::Address, vec![step])
+            .unwrap_err()
+            .cause
+        };
+        let reads = Limits {
+            max_reads: 0,
+            ..Limits::default()
+        };
+        let read_bytes = Limits {
+            max_read_bytes: 3,
+            ..Limits::default()
+        };
+        let instruction_bytes = Limits {
+            max_instruction_bytes: 3,
+            ..Limits::default()
+        };
+
+        for step in [signed, pc_relative.clone()] {
+            assert!(matches!(
+                run(reads, step.clone()),
+                EvaluationErrorCause::ReadLimitExceeded {
+                    actual: 1,
+                    limit: 0
+                }
+            ));
+            assert!(matches!(
+                run(read_bytes, step),
+                EvaluationErrorCause::ReadByteLimitExceeded {
+                    actual: 4,
+                    limit: 3
+                }
+            ));
         }
+        assert!(matches!(
+            run(instruction_bytes, pc_relative),
+            EvaluationErrorCause::InstructionByteLimitExceeded {
+                actual: 4,
+                limit: 3
+            }
+        ));
+    }
+
+    #[test]
+    fn identifies_each_memory_read_purpose() {
+        let mut bytes = vec![0; 13];
+        bytes[4..12].copy_from_slice(&(BASE + 12).to_le_bytes());
+        bytes[12] = 7;
+        let fixture = fixture(&bytes);
+        let value = fixture.run(
+            ValueKind::Unsigned,
+            vec![
+                Step::X86ResolvePcRelative {
+                    displacement_offset: 0,
+                    instruction_length: 4,
+                },
+                Step::ReadPointer {
+                    offset: 0,
+                    width: PointerWidth::U64,
+                },
+                Step::ReadUnsigned {
+                    offset: 0,
+                    width: IntegerWidth::U8,
+                },
+            ],
+        );
+
+        assert_eq!(value.unwrap(), Value::Unsigned(7));
+        assert_eq!(
+            *fixture.memory.purposes.borrow(),
+            [
+                ReadPurpose::Instruction,
+                ReadPurpose::Pointer,
+                ReadPurpose::Unsigned,
+            ]
+        );
     }
 
     #[test]
@@ -1529,255 +1410,41 @@ steps = [
         assert!(apply_match_offset(0, i64::MIN).is_err());
     }
 
+    #[cfg(feature = "serde")]
     #[test]
-    fn evaluates_typed_reads_and_explicit_conversion() {
-        let pointer = 0x1234_u64.to_le_bytes();
-        assert_eq!(
-            run(
-                &pointer,
-                TargetArchitecture::X86_64,
-                ValueKind::Address,
-                vec![Step::ReadPointer {
-                    offset: 0,
-                    width: PointerWidth::U64,
-                }],
-            )
-            .unwrap(),
-            Value::Address(0x1234)
-        );
-        assert_eq!(
-            run(
-                &[0x34, 0x12],
-                TargetArchitecture::X86_64,
-                ValueKind::Address,
-                vec![
-                    Step::ReadUnsigned {
-                        offset: 0,
-                        width: IntegerWidth::U16,
-                    },
-                    Step::UnsignedToAddress {},
-                ],
-            )
-            .unwrap(),
-            Value::Address(0x1234)
-        );
-    }
-
-    #[test]
-    fn identifies_each_memory_read_purpose() {
-        let mut bytes = vec![0; 13];
-        bytes[4..12].copy_from_slice(&(BASE + 12).to_le_bytes());
-        bytes[12] = 7;
-        let memory = TrackingMemory {
-            inner: TestMemory(bytes),
-            purposes: RefCell::new(Vec::new()),
-        };
-        let value = Plan::new(
-            ValueKind::Unsigned,
-            vec![
-                Step::X86ResolvePcRelative {
-                    displacement_offset: 0,
-                    instruction_length: 4,
-                },
-                Step::ReadPointer {
-                    offset: 0,
-                    width: PointerWidth::U64,
-                },
-                Step::ReadUnsigned {
-                    offset: 0,
-                    width: IntegerWidth::U8,
-                },
-            ],
-        )
-        .evaluate(
-            &memory,
-            BASE,
-            context(TargetArchitecture::X86_64),
-            Limits::default(),
-        )
-        .unwrap();
-
-        assert_eq!(value, Value::Unsigned(7));
-        assert_eq!(
-            *memory.purposes.borrow(),
-            [
-                ReadPurpose::Instruction,
-                ReadPurpose::Pointer,
-                ReadPurpose::Unsigned,
-            ]
-        );
-    }
-
-    #[test]
-    fn resolves_cross_architecture_instructions() {
-        assert_eq!(
-            run(
-                &(-8_i32).to_le_bytes(),
-                TargetArchitecture::X86_64,
-                ValueKind::Address,
-                vec![Step::X86ResolvePcRelative {
-                    displacement_offset: 0,
-                    instruction_length: 4,
-                }],
-            )
-            .unwrap(),
-            Value::Address(0x0ffc)
-        );
-        assert_eq!(
-            run(
-                &0x97ff_ffff_u32.to_le_bytes(),
-                TargetArchitecture::Aarch64,
-                ValueKind::Address,
-                vec![Step::Arm64FollowDirectBranch {}],
-            )
-            .unwrap(),
-            Value::Address(0x0ffc)
-        );
-    }
-
-    #[test]
-    fn reports_architecture_kind_pointer_and_null_errors() {
-        let architecture = run(
-            &[0; 4],
-            TargetArchitecture::X86_64,
-            ValueKind::Signed,
-            vec![Step::Arm64ReadImmediate {}],
-        )
-        .unwrap_err();
-        assert!(matches!(
-            architecture.cause,
-            EvaluationErrorCause::UnsupportedArchitecture { .. }
-        ));
-
-        let kind = run(
-            &[1],
-            TargetArchitecture::X86_64,
-            ValueKind::Address,
-            vec![Step::ReadUnsigned {
-                offset: 0,
-                width: IntegerWidth::U8,
-            }],
-        )
-        .unwrap_err();
-        assert!(matches!(
-            kind.cause,
-            EvaluationErrorCause::KindMismatch { .. }
-        ));
-
-        let null = run(
-            &[0; 8],
-            TargetArchitecture::X86_64,
-            ValueKind::Address,
-            vec![Step::ReadPointer {
-                offset: 0,
-                width: PointerWidth::U64,
-            }],
-        )
-        .unwrap_err();
-        assert!(matches!(null.cause, EvaluationErrorCause::NullPointer));
-
-        let width = Plan::new(
-            ValueKind::Address,
-            vec![Step::ReadPointer {
-                offset: 0,
-                width: PointerWidth::U32,
-            }],
-        )
-        .evaluate(
-            &TestMemory(vec![1; 8]),
-            BASE,
-            context(TargetArchitecture::X86_64),
-            Limits::default(),
-        )
-        .unwrap_err();
-        assert!(matches!(
-            width.cause,
-            EvaluationErrorCause::PointerWidthMismatch { .. }
-        ));
-
-        let range = Plan::new(
-            ValueKind::Unsigned,
-            vec![Step::ReadUnsigned {
-                offset: 0,
-                width: IntegerWidth::U16,
-            }],
-        )
-        .evaluate(
-            &TestMemory(vec![]),
-            u64::MAX,
-            context(TargetArchitecture::X86_64),
-            Limits::default(),
-        )
-        .unwrap_err();
-        assert!(matches!(range.cause, EvaluationErrorCause::AddressOverflow));
-    }
-
-    #[test]
-    fn enforces_whole_plan_limits() {
+    fn toml_steps_are_one_key_tables_and_round_trip() {
+        let source = r#"schema_version = 2
+result = "address"
+steps = [
+    { x86_resolve_pc_relative = { displacement_offset = 2, instruction_length = 7 } },
+    { unsigned_to_address = {} },
+]
+"#;
         let plan = Plan::new(
             ValueKind::Address,
-            vec![Step::Add { offset: 1 }, Step::Add { offset: 1 }],
-        );
-        let error = plan
-            .evaluate(
-                &TestMemory(vec![]),
-                BASE,
-                context(TargetArchitecture::X86_64),
-                Limits {
-                    max_steps: 1,
-                    ..Limits::default()
+            vec![
+                Step::X86ResolvePcRelative {
+                    displacement_offset: 2,
+                    instruction_length: 7,
                 },
-            )
-            .unwrap_err();
-        assert!(matches!(
-            error.cause,
-            EvaluationErrorCause::StepLimitExceeded { .. }
-        ));
-
-        let instruction = run_with_limits(
-            &[0; 4],
-            vec![Step::X86ResolvePcRelative {
-                displacement_offset: 0,
-                instruction_length: 4,
-            }],
-            Limits {
-                max_instruction_bytes: 3,
-                ..Limits::default()
-            },
+                Step::UnsignedToAddress {},
+            ],
         );
-        assert!(matches!(
-            instruction.unwrap_err().cause,
-            EvaluationErrorCause::InstructionByteLimitExceeded { .. }
-        ));
+        assert_eq!(toml::from_str::<Plan>(source).unwrap(), plan);
 
-        let reads = run_with_limits(
-            &[1],
-            vec![Step::ReadUnsigned {
-                offset: 0,
-                width: IntegerWidth::U8,
+        let signed = Plan::new(
+            ValueKind::Signed,
+            vec![Step::ReadSigned {
+                offset: -1,
+                width: SignedIntegerWidth::I8,
             }],
-            Limits {
-                max_reads: 0,
-                ..Limits::default()
-            },
         );
-        assert!(matches!(
-            reads.unwrap_err().cause,
-            EvaluationErrorCause::ReadLimitExceeded { .. }
-        ));
-    }
-
-    fn run_with_limits(
-        bytes: &[u8],
-        steps: Vec<Step>,
-        limits: Limits,
-    ) -> Result<Value, EvaluationError<TestMemoryError>> {
-        Plan::new(ValueKind::Unsigned, steps).evaluate(
-            &TestMemory(bytes.to_vec()),
-            BASE,
-            context(TargetArchitecture::X86_64),
-            limits,
-        )
+        for plan in [plan, signed] {
+            let encoded = toml::to_string(&plan).unwrap();
+            assert_eq!(toml::from_str::<Plan>(&encoded).unwrap(), plan);
+            let encoded = serde_json::to_string(&plan).unwrap();
+            assert_eq!(serde_json::from_str::<Plan>(&encoded).unwrap(), plan);
+        }
     }
 
     #[cfg(feature = "serde")]
