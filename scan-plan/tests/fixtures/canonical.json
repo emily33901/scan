@@ -208,6 +208,14 @@
       "expected": { "outcome": "value", "kind": "address", "value": 4104 }
     },
     {
+      "name": "arm instructions stay little-endian on big-endian targets",
+      "context": { "architecture": "aarch64", "pointer_width": "u64", "byte_order": "big" },
+      "raw_match": 4096,
+      "memory": [{ "address": 4096, "bytes": [2, 0, 0, 148] }],
+      "plan": { "schema_version": 2, "result": "address", "steps": [{"arm64_follow_direct_branch": {}}] },
+      "expected": { "outcome": "value", "kind": "address", "value": 4104 }
+    },
+    {
       "name": "architecture mismatch is rejected at action",
       "context": { "architecture": "x86_64", "pointer_width": "u64", "byte_order": "little" },
       "raw_match": 4096,

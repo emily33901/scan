@@ -748,7 +748,8 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
         }
     }
 
-    /// Reads little-endian x86-64 instruction bytes.
+    /// Reads an instruction field. x86-64 and A64 both encode instructions
+    /// little-endian, whatever the target's data byte order.
     fn read_instruction(
         &mut self,
         address: u64,
@@ -757,15 +758,8 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
         self.read_scalar(address, ReadPurpose::Instruction, len, ByteOrder::Little)
     }
 
-    /// Reads one A64 instruction word.
     fn read_a64(&mut self, address: u64) -> Result<u32, EvaluationErrorCause<M::Error>> {
-        let word = self.read_scalar(
-            address,
-            ReadPurpose::Instruction,
-            4,
-            self.context.byte_order,
-        )?;
-        Ok(word as u32)
+        Ok(self.read_instruction(address, 4)? as u32)
     }
 
     fn follow_x86_branch(&mut self, address: u64) -> Result<u64, EvaluationErrorCause<M::Error>> {
