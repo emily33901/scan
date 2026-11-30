@@ -20,6 +20,5 @@ mod vmthook;
 
 pub use vmthook::thunk::{AsCraneliftAbi, ThunkablePostHook, ThunkablePreHook};
 pub use vmthook::{
-    restore_instance, HookDiagnostics, HookError, HookFunction, HookId, HookInfo,
-    HookMemoryOperation, HookOptions, HookResult, HookStatus,
+    install_post_hook, install_pre_hook, HookError, HookMemoryOperation, HookResult,
 };
