@@ -1,21 +1,67 @@
 //! Live-memory adapters for portable address-resolution plans.
 
 use std::mem::size_of;
+use std::ops::Range;
 
 use thiserror::Error;
 
 use crate::memory::{
-    Access, Address, DirectMemoryAccess, DirectMemoryScope, FaultContainedMemoryAccess, MemoryError,
+    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope,
+    FaultContainedMemoryAccess, MemoryError,
 };
+use crate::module::{LoadedModule, Section};
 
 pub use scan_plan::{
     ByteOrder, EvaluationError as PlanEvaluationError,
     EvaluationErrorCause as PlanEvaluationErrorCause, InstructionError,
     IntegerWidth as PlanIntegerWidth, Limits as PlanLimits, Operation as MethodOperation,
-    Operation as PlanOperation, Plan, PlanMemory, PointerWidth, ReadPurpose, SignedIntegerWidth,
-    Step as PlanStep, TargetArchitecture, TargetContext, Value as PlanValue,
+    Operation as PlanOperation, Permission, Plan, PlanMemory, PointerWidth, ReadPurpose,
+    SignedIntegerWidth, Step as PlanStep, TargetArchitecture, TargetContext, Value as PlanValue,
     ValueKind as MethodValueKind, ValueKind as PlanValueKind, SCHEMA_VERSION,
 };
+
+/// The module a plan evaluation is scoped to. Adapters given one answer
+/// [`PlanMemory::module_contains`] and [`PlanMemory::code_section`].
+#[derive(Clone, Copy, Debug)]
+pub struct PlanModule<'a> {
+    module: &'a LoadedModule,
+    code_section: &'a Section,
+}
+
+impl<'a> PlanModule<'a> {
+    pub const fn new(module: &'a LoadedModule, code_section: &'a Section) -> Self {
+        Self {
+            module,
+            code_section,
+        }
+    }
+
+    fn contains(self, address: u64) -> bool {
+        usize::try_from(address)
+            .is_ok_and(|address| self.module.contains_address(Address::new(address)))
+    }
+
+    fn code_section(self) -> Range<u64> {
+        let range = self.code_section.range;
+        range.start().get() as u64..range.end().get() as u64
+    }
+}
+
+fn check_permission(
+    range: Range<u64>,
+    permission: Permission,
+    check_range: impl FnOnce(AddressRange, Access) -> Result<(), MemoryError>,
+) -> Result<(), PlanEvaluationErrorCause<MemoryError>> {
+    let access = match permission {
+        Permission::Read => Access::READ,
+        Permission::Write => Access::WRITE,
+        Permission::Execute => Access::EXECUTE,
+    };
+    checked_address(range.start)
+        .and_then(|start| AddressRange::from_bounds(start, checked_address(range.end)?))
+        .and_then(|range| check_range(range, access))
+        .map_err(PlanEvaluationErrorCause::Memory)
+}
 
 pub mod x86_64;
 
@@ -29,6 +75,7 @@ pub mod x86_64;
 pub struct DirectPlanMemory<'a, M: ?Sized> {
     memory: &'a M,
     max_regions_per_read: usize,
+    module: Option<PlanModule<'a>>,
 }
 
 impl<'a, M: DirectMemoryAccess + ?Sized> DirectPlanMemory<'a, M> {
@@ -42,12 +89,38 @@ impl<'a, M: DirectMemoryAccess + ?Sized> DirectPlanMemory<'a, M> {
         Self {
             memory,
             max_regions_per_read,
+            module: None,
         }
+    }
+
+    /// Scopes module and code-section assertions to `module`.
+    pub const fn with_module(mut self, module: PlanModule<'a>) -> Self {
+        self.module = Some(module);
+        self
     }
 }
 
 impl<M: DirectMemoryAccess + ?Sized> PlanMemory for DirectPlanMemory<'_, M> {
     type Error = MemoryError;
+
+    fn check_permission(
+        &self,
+        range: Range<u64>,
+        permission: Permission,
+    ) -> Result<(), PlanEvaluationErrorCause<MemoryError>> {
+        check_permission(range, permission, |range, access| {
+            self.memory
+                .check_range(range, access, self.max_regions_per_read)
+        })
+    }
+
+    fn module_contains(&self, address: u64) -> Option<bool> {
+        self.module.map(|module| module.contains(address))
+    }
+
+    fn code_section(&self) -> Option<Range<u64>> {
+        self.module.map(PlanModule::code_section)
+    }
 
     fn read_exact(
         &self,
@@ -71,6 +144,7 @@ impl<M: DirectMemoryAccess + ?Sized> PlanMemory for DirectPlanMemory<'_, M> {
 pub struct ScopedPlanMemory<'a, 'scope, M: ?Sized> {
     scope: &'a DirectMemoryScope<'scope, M>,
     max_regions_per_read: usize,
+    module: Option<PlanModule<'a>>,
 }
 
 impl<'a, 'scope, M: DirectMemoryAccess + ?Sized> ScopedPlanMemory<'a, 'scope, M> {
@@ -78,12 +152,38 @@ impl<'a, 'scope, M: DirectMemoryAccess + ?Sized> ScopedPlanMemory<'a, 'scope, M>
         Self {
             scope,
             max_regions_per_read,
+            module: None,
         }
+    }
+
+    /// Scopes module and code-section assertions to `module`.
+    pub const fn with_module(mut self, module: PlanModule<'a>) -> Self {
+        self.module = Some(module);
+        self
     }
 }
 
 impl<M: DirectMemoryAccess + ?Sized> PlanMemory for ScopedPlanMemory<'_, '_, M> {
     type Error = MemoryError;
+
+    fn check_permission(
+        &self,
+        range: Range<u64>,
+        permission: Permission,
+    ) -> Result<(), PlanEvaluationErrorCause<MemoryError>> {
+        check_permission(range, permission, |range, access| {
+            self.scope
+                .check_range(range, access, self.max_regions_per_read)
+        })
+    }
+
+    fn module_contains(&self, address: u64) -> Option<bool> {
+        self.module.map(|module| module.contains(address))
+    }
+
+    fn code_section(&self) -> Option<Range<u64>> {
+        self.module.map(PlanModule::code_section)
+    }
 
     fn read_exact(
         &self,
@@ -105,6 +205,7 @@ impl<M: DirectMemoryAccess + ?Sized> PlanMemory for ScopedPlanMemory<'_, '_, M> 
 pub struct FaultContainedPlanMemory<'a, M: ?Sized> {
     memory: &'a M,
     max_regions_per_read: usize,
+    module: Option<PlanModule<'a>>,
 }
 
 impl<'a, M: FaultContainedMemoryAccess + ?Sized> FaultContainedPlanMemory<'a, M> {
@@ -112,12 +213,38 @@ impl<'a, M: FaultContainedMemoryAccess + ?Sized> FaultContainedPlanMemory<'a, M>
         Self {
             memory,
             max_regions_per_read,
+            module: None,
         }
+    }
+
+    /// Scopes module and code-section assertions to `module`.
+    pub const fn with_module(mut self, module: PlanModule<'a>) -> Self {
+        self.module = Some(module);
+        self
     }
 }
 
 impl<M: FaultContainedMemoryAccess + ?Sized> PlanMemory for FaultContainedPlanMemory<'_, M> {
     type Error = MemoryError;
+
+    fn check_permission(
+        &self,
+        range: Range<u64>,
+        permission: Permission,
+    ) -> Result<(), PlanEvaluationErrorCause<MemoryError>> {
+        check_permission(range, permission, |range, access| {
+            self.memory
+                .check_range(range, access, self.max_regions_per_read)
+        })
+    }
+
+    fn module_contains(&self, address: u64) -> Option<bool> {
+        self.module.map(|module| module.contains(address))
+    }
+
+    fn code_section(&self) -> Option<Range<u64>> {
+        self.module.map(PlanModule::code_section)
+    }
 
     fn read_exact(
         &self,
@@ -876,6 +1003,73 @@ mod tests {
             with_direct_memory_scope(&memory, |scope| evaluate(&ScopedPlanMemory::new(scope, 1)))
         };
         assert_eq!(scoped, PlanValue::Unsigned(0x1234));
+    }
+
+    #[test]
+    fn adapters_answer_assertion_facts_from_module_and_mappings() {
+        use crate::memory::{with_direct_memory_scope, ModuleId};
+        use crate::module::{ImageFormat, SectionKind};
+        use scan_plan::Assertion;
+
+        let memory = memory(&[0; 0x20]);
+        let code = AddressRange::new(BASE, 0x10).unwrap();
+        let module = LoadedModule {
+            id: ModuleId(7),
+            path: "fixture".into(),
+            image: BASE.checked_range(0x20).unwrap(),
+            mapped_ranges: vec![BASE.checked_range(0x20).unwrap()],
+            format: ImageFormat::Pe,
+            sections: vec![Section {
+                name: ".text".to_owned(),
+                range: code,
+                access: Access::READ | Access::EXECUTE,
+                kind: SectionKind::Code,
+            }],
+        };
+        let plan_module = PlanModule::new(&module, &module.sections[0]);
+        let check = |memory: &dyn PlanMemory<Error = MemoryError>, offset: u64, assertion| {
+            Plan::new(PlanValueKind::Address, vec![PlanStep::Assert(assertion)])
+                .evaluate(
+                    memory,
+                    BASE.get() as u64 + offset,
+                    native_target_context(),
+                    PlanLimits::default(),
+                )
+                .map_err(|error| error.cause)
+        };
+        let checks = |memory: &dyn PlanMemory<Error = MemoryError>| {
+            assert!(check(memory, 0, Assertion::InCodeSection).is_ok());
+            assert!(matches!(
+                check(memory, 0x10, Assertion::InCodeSection),
+                Err(PlanEvaluationErrorCause::AssertionFailed { .. })
+            ));
+            assert!(check(memory, 0x1f, Assertion::ModuleRange).is_ok());
+            assert!(check(memory, 0x20, Assertion::ModuleRange).is_err());
+            assert!(check(memory, 0, Assertion::Readable(0x20)).is_ok());
+            assert!(matches!(
+                check(memory, 0, Assertion::Readable(0x21)),
+                Err(PlanEvaluationErrorCause::Memory(_))
+            ));
+            assert!(check(memory, 0, Assertion::Writable(1)).is_err());
+        };
+
+        // SAFETY: FakeMemory owns stable initialized storage for the evaluation.
+        checks(&unsafe { DirectPlanMemory::new(&memory, 1) }.with_module(plan_module));
+        checks(&FaultContainedPlanMemory::new(&memory, 1).with_module(plan_module));
+        // SAFETY: FakeMemory owns stable initialized storage for the scope.
+        unsafe {
+            with_direct_memory_scope(&memory, |scope| {
+                checks(&ScopedPlanMemory::new(scope, 1).with_module(plan_module));
+                assert!(matches!(
+                    check(
+                        &ScopedPlanMemory::new(scope, 1),
+                        0,
+                        Assertion::InCodeSection
+                    ),
+                    Err(PlanEvaluationErrorCause::UnsupportedAssertion)
+                ));
+            });
+        }
     }
 
     #[test]

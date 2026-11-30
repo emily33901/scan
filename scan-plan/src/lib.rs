@@ -5,6 +5,7 @@ pub mod x86_64;
 
 use std::error::Error as StdError;
 use std::fmt;
+use std::ops::Range;
 
 use thiserror::Error;
 
@@ -154,17 +155,26 @@ impl SignedIntegerWidth {
 )]
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Assertion {
+    /// The integer value of the current value is a multiple of this power of two.
     Aligned(usize),
     IntegerRange {
         min: i64,
         max: i64,
     },
+    /// This many bytes from the current address are readable.
     Readable(usize),
+    /// This many bytes from the current address are writable.
     Writable(usize),
+    /// The current address is executable and instruction-aligned for the target.
     Executable,
+    /// The current address lies in the module this evaluation is scoped to.
     ModuleRange,
+    /// The current address lies in that module's selected code section.
+    InCodeSection,
+    /// The current address starts an instruction in the selected code section.
+    /// Only fixed-width targets can prove this without decoding.
     InstructionBoundary,
-    Section(String),
+    /// The current address holds this NUL-terminated string.
     StringValue {
         value: String,
         #[cfg_attr(feature = "serde", serde(default))]
@@ -320,20 +330,26 @@ pub enum ReadPurpose {
     Pointer,
     Unsigned,
     Signed,
+    /// Bytes compared by a [`Assertion::StringValue`] assertion.
+    String,
 }
 
-/// Checked access to bytes in the target's virtual address space.
+/// A memory permission required by an assertion.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Permission {
+    Read,
+    Write,
+    Execute,
+}
+
+/// Checked access to the target's virtual address space, plus the facts that
+/// assertions are evaluated against.
+///
+/// Only [`read_exact`](Self::read_exact) is required. A backend that cannot
+/// answer a fact query keeps the default, and assertions that need that fact
+/// fail with [`EvaluationErrorCause::UnsupportedAssertion`].
 pub trait PlanMemory {
     type Error: StdError + 'static;
-
-    /// Checks a predicate against the current value using the target memory context.
-    fn check_assertion(
-        &self,
-        _value: Value,
-        _assertion: &Assertion,
-    ) -> Result<(), EvaluationErrorCause<Self::Error>> {
-        Err(EvaluationErrorCause::UnsupportedAssertion)
-    }
 
     fn read_exact(
         &self,
@@ -341,6 +357,25 @@ pub trait PlanMemory {
         purpose: ReadPurpose,
         destination: &mut [u8],
     ) -> Result<(), Self::Error>;
+
+    /// Succeeds only when every byte of `range` is mapped with `permission`.
+    fn check_permission(
+        &self,
+        _range: Range<u64>,
+        _permission: Permission,
+    ) -> Result<(), EvaluationErrorCause<Self::Error>> {
+        Err(EvaluationErrorCause::UnsupportedAssertion)
+    }
+
+    /// Whether `address` lies in the module this evaluation is scoped to.
+    fn module_contains(&self, _address: u64) -> Option<bool> {
+        None
+    }
+
+    /// The address range of the scoped module's selected code section.
+    fn code_section(&self) -> Option<Range<u64>> {
+        None
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -437,8 +472,10 @@ pub enum EvaluationErrorCause<E: StdError + 'static> {
         required: TargetArchitecture,
         actual: TargetArchitecture,
     },
-    #[error("target memory provider does not support this assertion")]
+    #[error("target memory provider cannot answer this assertion")]
     UnsupportedAssertion,
+    #[error("assertion {assertion:?} does not hold for {value:?}")]
+    AssertionFailed { assertion: Assertion, value: Value },
     #[error("memory access failed")]
     Memory(#[source] E),
     #[error("instruction decoding failed")]
@@ -620,6 +657,106 @@ impl<M: PlanMemory + ?Sized> Evaluation<'_, M> {
         )?;
         Ok((bytes, length))
     }
+
+    fn assertion_holds(
+        &mut self,
+        value: Value,
+        assertion: &Assertion,
+    ) -> Result<bool, EvaluationErrorCause<M::Error>> {
+        let integer = match value {
+            Value::Address(value) | Value::Unsigned(value) => i128::from(value),
+            Value::Signed(value) => i128::from(value),
+        };
+        match assertion {
+            Assertion::Aligned(alignment) => {
+                return Ok(alignment.is_power_of_two() && integer % *alignment as i128 == 0)
+            }
+            Assertion::IntegerRange { min, max } => {
+                return Ok((i128::from(*min)..=i128::from(*max)).contains(&integer))
+            }
+            _ => {}
+        }
+
+        let address = value
+            .into_address()
+            .map_err(|actual| EvaluationErrorCause::AddressRequired { actual })?;
+        let memory = self.memory;
+        let code_section = || {
+            memory
+                .code_section()
+                .ok_or(EvaluationErrorCause::UnsupportedAssertion)
+        };
+        Ok(match assertion {
+            Assertion::Readable(len) => {
+                self.require_permission(address, *len, Permission::Read)?;
+                true
+            }
+            Assertion::Writable(len) => {
+                self.require_permission(address, *len, Permission::Write)?;
+                true
+            }
+            Assertion::Executable => {
+                self.require_permission(address, 1, Permission::Execute)?;
+                self.instruction_aligned(address)
+            }
+            Assertion::ModuleRange => memory
+                .module_contains(address)
+                .ok_or(EvaluationErrorCause::UnsupportedAssertion)?,
+            Assertion::InCodeSection => code_section()?.contains(&address),
+            Assertion::InstructionBoundary => match self.context.architecture {
+                // Variable-length instructions cannot be proven without decoding.
+                TargetArchitecture::X86_64 => {
+                    return Err(EvaluationErrorCause::UnsupportedAssertion)
+                }
+                TargetArchitecture::Aarch64 => {
+                    code_section()?.contains(&address) && self.instruction_aligned(address)
+                }
+            },
+            Assertion::StringValue { value, encoding } => {
+                self.string_equals(address, value, *encoding)?
+            }
+            Assertion::Aligned(_) | Assertion::IntegerRange { .. } => unreachable!("handled above"),
+        })
+    }
+
+    fn require_permission(
+        &self,
+        address: u64,
+        len: usize,
+        permission: Permission,
+    ) -> Result<(), EvaluationErrorCause<M::Error>> {
+        let len = u64::try_from(len).map_err(|_| EvaluationErrorCause::AddressOverflow)?;
+        let end = checked_add(address, len)?;
+        self.memory.check_permission(address..end, permission)
+    }
+
+    fn instruction_aligned(&self, address: u64) -> bool {
+        match self.context.architecture {
+            TargetArchitecture::X86_64 => true,
+            TargetArchitecture::Aarch64 => address % 4 == 0,
+        }
+    }
+
+    fn string_equals(
+        &mut self,
+        address: u64,
+        expected: &str,
+        encoding: StringEncoding,
+    ) -> Result<bool, EvaluationErrorCause<M::Error>> {
+        let mut expected = match encoding {
+            StringEncoding::Utf8 => expected.as_bytes().to_vec(),
+            StringEncoding::Utf16Le => expected.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        };
+        let terminator = match encoding {
+            StringEncoding::Utf8 => 1,
+            StringEncoding::Utf16Le => 2,
+        };
+        expected.resize(expected.len() + terminator, 0);
+
+        let mut actual = vec![0; expected.len()];
+        self.read(address, ReadPurpose::String, &mut actual)?;
+        Ok(actual == expected)
+    }
 }
 
 pub fn evaluate<M: PlanMemory + ?Sized>(
@@ -682,7 +819,12 @@ fn evaluate_step<M: PlanMemory + ?Sized>(
         }
     }
     if let Step::Assert(assertion) = step {
-        evaluation.memory.check_assertion(value, assertion)?;
+        if !evaluation.assertion_holds(value, assertion)? {
+            return Err(EvaluationErrorCause::AssertionFailed {
+                assertion: assertion.clone(),
+                value,
+            });
+        }
         return Ok(value);
     }
     if let Step::UnsignedToAddress {} = step {
@@ -810,18 +952,37 @@ mod tests {
 
     struct TestMemory(Vec<u8>);
 
+    /// The test module spans `BASE..MODULE_END`; its code section is the first
+    /// `CODE_LEN` bytes. Only bytes backed by the memory vector are readable.
+    const MODULE_END: u64 = BASE + 0x100;
+    const CODE_LEN: u64 = 0x10;
+
     impl PlanMemory for TestMemory {
         type Error = TestMemoryError;
 
-        fn check_assertion(
+        fn check_permission(
             &self,
-            value: Value,
-            assertion: &Assertion,
+            range: Range<u64>,
+            permission: Permission,
         ) -> Result<(), EvaluationErrorCause<Self::Error>> {
-            match (value, assertion) {
-                (Value::Address(address), Assertion::ModuleRange) if address == BASE => Ok(()),
-                _ => Err(EvaluationErrorCause::Memory(TestMemoryError)),
+            let mapped = BASE..BASE + self.0.len() as u64;
+            let granted = match permission {
+                Permission::Read => mapped,
+                Permission::Execute => BASE..BASE + CODE_LEN,
+                Permission::Write => 0..0,
+            };
+            if range.start >= granted.start && range.end <= granted.end {
+                return Ok(());
             }
+            Err(EvaluationErrorCause::Memory(TestMemoryError))
+        }
+
+        fn module_contains(&self, address: u64) -> Option<bool> {
+            Some((BASE..MODULE_END).contains(&address))
+        }
+
+        fn code_section(&self) -> Option<Range<u64>> {
+            Some(BASE..BASE + CODE_LEN)
         }
 
         fn read_exact(
@@ -874,15 +1035,220 @@ mod tests {
     #[test]
     fn inline_assertion_observes_current_value_before_next_step() {
         let check = Step::Assert(Assertion::ModuleRange);
-        let add = Step::Add { offset: 1 };
+        let add = Step::Add { offset: -1 };
         let run = |steps| run(&[], TargetArchitecture::X86_64, ValueKind::Address, steps);
         assert_eq!(
             run(vec![check.clone(), add.clone()]).unwrap(),
-            Value::Address(BASE + 1)
+            Value::Address(BASE - 1)
         );
         let error = run(vec![add, check]).unwrap_err();
         assert_eq!(error.step_index, 1);
         assert_eq!(error.operation, Operation::Assert);
+        assert!(matches!(
+            error.cause,
+            EvaluationErrorCause::AssertionFailed {
+                assertion: Assertion::ModuleRange,
+                value: Value::Address(address),
+            } if address == BASE - 1
+        ));
+    }
+
+    fn assert_at(
+        bytes: &[u8],
+        architecture: TargetArchitecture,
+        start: u64,
+        assertion: Assertion,
+    ) -> Result<Value, EvaluationErrorCause<TestMemoryError>> {
+        Plan::new(ValueKind::Address, vec![Step::Assert(assertion)])
+            .evaluate(
+                &TestMemory(bytes.to_vec()),
+                start,
+                context(architecture),
+                Limits::default(),
+            )
+            .map_err(|error| error.cause)
+    }
+
+    fn holds(result: Result<Value, EvaluationErrorCause<TestMemoryError>>) -> bool {
+        match result {
+            Ok(_) => true,
+            Err(EvaluationErrorCause::AssertionFailed { .. } | EvaluationErrorCause::Memory(_)) => {
+                false
+            }
+            Err(other) => panic!("assertion could not be evaluated: {other}"),
+        }
+    }
+
+    #[test]
+    fn value_assertions_need_no_backend_facts() {
+        let memory = TrackingMemory {
+            inner: TestMemory(vec![]),
+            purposes: RefCell::new(Vec::new()),
+        };
+        let evaluate = |start, assertion| {
+            Plan::new(ValueKind::Address, vec![Step::Assert(assertion)]).evaluate(
+                &memory,
+                start,
+                context(TargetArchitecture::X86_64),
+                Limits::default(),
+            )
+        };
+        assert!(evaluate(0x1008, Assertion::Aligned(8)).is_ok());
+        assert!(evaluate(0x1004, Assertion::Aligned(8)).is_err());
+        assert!(evaluate(0x1004, Assertion::Aligned(3)).is_err());
+        assert!(evaluate(5, Assertion::IntegerRange { min: 0, max: 5 }).is_ok());
+        assert!(evaluate(6, Assertion::IntegerRange { min: 0, max: 5 }).is_err());
+
+        let signed = run(
+            &[0xf8],
+            TargetArchitecture::X86_64,
+            ValueKind::Signed,
+            vec![
+                Step::ReadSigned {
+                    offset: 0,
+                    width: SignedIntegerWidth::I8,
+                },
+                Step::Assert(Assertion::IntegerRange { min: -8, max: -8 }),
+                Step::Assert(Assertion::Aligned(8)),
+            ],
+        );
+        assert_eq!(signed.unwrap(), Value::Signed(-8));
+
+        let unsupported = evaluate(BASE, Assertion::InCodeSection).unwrap_err();
+        assert!(matches!(
+            unsupported.cause,
+            EvaluationErrorCause::UnsupportedAssertion
+        ));
+    }
+
+    #[test]
+    fn address_assertions_reject_scalar_values() {
+        let error = run(
+            &[1],
+            TargetArchitecture::X86_64,
+            ValueKind::Unsigned,
+            vec![
+                Step::ReadUnsigned {
+                    offset: 0,
+                    width: IntegerWidth::U8,
+                },
+                Step::Assert(Assertion::InCodeSection),
+            ],
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error.cause,
+            EvaluationErrorCause::AddressRequired {
+                actual: ValueKind::Unsigned
+            }
+        ));
+    }
+
+    #[test]
+    fn module_and_section_assertions_use_backend_ranges() {
+        let x86 = TargetArchitecture::X86_64;
+        assert!(holds(assert_at(&[], x86, BASE, Assertion::InCodeSection)));
+        assert!(!holds(assert_at(
+            &[],
+            x86,
+            BASE + CODE_LEN,
+            Assertion::InCodeSection
+        )));
+        assert!(holds(assert_at(
+            &[],
+            x86,
+            BASE + CODE_LEN,
+            Assertion::ModuleRange
+        )));
+        assert!(!holds(assert_at(
+            &[],
+            x86,
+            MODULE_END,
+            Assertion::ModuleRange
+        )));
+    }
+
+    #[test]
+    fn permission_assertions_cover_the_whole_range() {
+        let x86 = TargetArchitecture::X86_64;
+        assert!(holds(assert_at(&[0; 8], x86, BASE, Assertion::Readable(8))));
+        assert!(!holds(assert_at(
+            &[0; 8],
+            x86,
+            BASE,
+            Assertion::Readable(9)
+        )));
+        assert!(!holds(assert_at(
+            &[0; 8],
+            x86,
+            BASE,
+            Assertion::Writable(1)
+        )));
+        assert!(holds(assert_at(&[], x86, BASE + 1, Assertion::Executable)));
+        assert!(!holds(assert_at(
+            &[],
+            x86,
+            BASE + CODE_LEN,
+            Assertion::Executable
+        )));
+
+        let overflow = assert_at(&[], x86, u64::MAX, Assertion::Readable(2)).unwrap_err();
+        assert!(matches!(overflow, EvaluationErrorCause::AddressOverflow));
+    }
+
+    #[test]
+    fn instruction_assertions_follow_target_architecture() {
+        let arm = TargetArchitecture::Aarch64;
+        assert!(holds(assert_at(&[], arm, BASE + 4, Assertion::Executable)));
+        assert!(!holds(assert_at(&[], arm, BASE + 2, Assertion::Executable)));
+        assert!(holds(assert_at(
+            &[],
+            arm,
+            BASE + 4,
+            Assertion::InstructionBoundary
+        )));
+        assert!(!holds(assert_at(
+            &[],
+            arm,
+            BASE + 2,
+            Assertion::InstructionBoundary
+        )));
+        assert!(!holds(assert_at(
+            &[],
+            arm,
+            BASE + CODE_LEN,
+            Assertion::InstructionBoundary
+        )));
+
+        let x86 = assert_at(
+            &[],
+            TargetArchitecture::X86_64,
+            BASE,
+            Assertion::InstructionBoundary,
+        );
+        assert!(matches!(
+            x86.unwrap_err(),
+            EvaluationErrorCause::UnsupportedAssertion
+        ));
+    }
+
+    #[test]
+    fn string_assertions_compare_terminated_encodings() {
+        let x86 = TargetArchitecture::X86_64;
+        let utf8 = |value: &str| Assertion::StringValue {
+            value: value.to_owned(),
+            encoding: StringEncoding::Utf8,
+        };
+        assert!(holds(assert_at(b"Live\0", x86, BASE, utf8("Live"))));
+        assert!(!holds(assert_at(b"Live 12\0", x86, BASE, utf8("Live"))));
+        assert!(!holds(assert_at(b"Live", x86, BASE, utf8("Live"))));
+
+        let utf16: Vec<u8> = "Live\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let assertion = Assertion::StringValue {
+            value: "Live".to_owned(),
+            encoding: StringEncoding::Utf16Le,
+        };
+        assert!(holds(assert_at(&utf16, x86, BASE, assertion)));
     }
 
     fn run(
