@@ -243,12 +243,26 @@ pub enum ModuleError {
     },
     #[error("module name {name} is ambiguous")]
     AmbiguousName { name: String },
-    #[error("module observation operation {operation} failed with code {code}")]
-    Platform { operation: &'static str, code: i64 },
+    #[cfg(target_os = "windows")]
+    #[error("module observation operation {operation} failed")]
+    Windows {
+        operation: &'static str,
+        #[source]
+        source: windows::core::Error,
+    },
+    #[cfg(target_os = "macos")]
+    #[error("module observation operation {operation} failed with kern_return_t {code}")]
+    Mach { operation: &'static str, code: i32 },
     #[error("loaded module observation is unsupported on this platform")]
     UnsupportedPlatform,
+    #[error("loaded module list kept changing during enumeration")]
+    ModuleListChanged,
+    #[error("loaded image {index} changed while it was being observed")]
+    ImageChanged { index: usize },
     #[error("loaded image {index} has no {field}")]
     MissingImageField { index: usize, field: &'static str },
+    #[error("loaded image {index} reports a null base or zero size")]
+    EmptyImage { index: usize },
     #[error("loaded image {index} path exceeds {limit} units")]
     PathLimit { index: usize, limit: usize },
     #[error("invalid pattern: {message}")]
@@ -261,56 +275,22 @@ pub enum ModuleError {
 
 #[cfg(target_os = "windows")]
 mod platform_modules {
-    use std::ffi::{c_void, OsString};
-    use std::mem::{size_of, zeroed};
+    use std::ffi::{OsStr, OsString};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::PathBuf;
     use std::ptr;
+
+    use windows::Win32::Foundation::{HANDLE, HMODULE, MAX_PATH};
+    use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+    use windows::Win32::System::ProcessStatus::{
+        K32EnumProcessModules, K32GetModuleFileNameExW, K32GetModuleInformation, MODULEINFO,
+    };
+    use windows::Win32::System::Threading::GetCurrentProcess;
 
     use super::{Address, ModuleCandidate, ModuleError, ModuleId};
 
     const MAX_PATH_UNITS: usize = 32_768;
     const MAX_ENUMERATION_ATTEMPTS: usize = 3;
-
-    #[repr(C)]
-    struct ModuleInfo {
-        base: *mut c_void,
-        image_size: u32,
-        entry_point: *mut c_void,
-    }
-
-    // SAFETY: these declarations match the documented Win32 signatures. Each
-    // call site validates buffer extents and the provenance of process/module
-    // handles before crossing the FFI boundary.
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetCurrentProcess() -> isize;
-        fn K32EnumProcessModules(
-            process: isize,
-            modules: *mut isize,
-            bytes: u32,
-            needed: *mut u32,
-        ) -> i32;
-        fn K32GetModuleFileNameExW(
-            process: isize,
-            module: isize,
-            filename: *mut u16,
-            size: u32,
-        ) -> u32;
-        fn K32GetModuleInformation(
-            process: isize,
-            module: isize,
-            information: *mut ModuleInfo,
-            size: u32,
-        ) -> i32;
-        fn CompareStringOrdinal(
-            first: *const u16,
-            first_len: i32,
-            second: *const u16,
-            second_len: i32,
-            ignore_case: i32,
-        ) -> i32;
-    }
 
     pub(super) fn loaded_module_candidates(
         max_modules: usize,
@@ -318,24 +298,23 @@ mod platform_modules {
         // SAFETY: GetCurrentProcess returns a non-owning pseudo-handle which
         // must not be closed.
         let process = unsafe { GetCurrentProcess() };
-        let modules = enumerate_modules(process, max_modules)?;
-        let mut candidates = Vec::with_capacity(modules.len());
-        for (index, module) in modules.into_iter().enumerate() {
-            candidates.push(candidate(process, module, index)?);
-        }
-        Ok(candidates)
+        enumerate_modules(process, max_modules)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, module)| candidate(process, module, index))
+            .collect()
     }
 
-    fn enumerate_modules(process: isize, max_modules: usize) -> Result<Vec<isize>, ModuleError> {
-        let mut needed = 0u32;
+    fn enumerate_modules(process: HANDLE, max_modules: usize) -> Result<Vec<HMODULE>, ModuleError> {
+        let mut needed = 0;
         // SAFETY: a null buffer and zero size request only the required byte
         // count; `needed` is a valid output pointer.
-        if unsafe { K32EnumProcessModules(process, ptr::null_mut(), 0, &mut needed) } == 0 {
-            return Err(platform_error("K32EnumProcessModules(size)"));
-        }
+        unsafe { K32EnumProcessModules(process, ptr::null_mut(), 0, &mut needed) }
+            .ok()
+            .map_err(windows_error("K32EnumProcessModules"))?;
 
         for _ in 0..MAX_ENUMERATION_ATTEMPTS {
-            let count = byte_count_to_modules(needed)?;
+            let count = module_count(needed);
             if count > max_modules {
                 return Err(ModuleError::CountLimit {
                     kind: "module",
@@ -343,99 +322,47 @@ mod platform_modules {
                     limit: max_modules,
                 });
             }
-            if count == 0 {
-                return Ok(Vec::new());
-            }
-            let mut modules = vec![0isize; count];
-            let supplied = u32::try_from(
-                modules
-                    .len()
-                    .checked_mul(size_of::<isize>())
-                    .ok_or(ModuleError::AddressOverflow)?,
-            )
-            .map_err(|_| ModuleError::AddressOverflow)?;
-            let mut returned = 0u32;
+
+            let mut modules = vec![HMODULE::default(); count];
+            let supplied = u32::try_from(size_of_val(modules.as_slice()))
+                .map_err(|_| ModuleError::AddressOverflow)?;
+            let mut returned = 0;
             // SAFETY: `modules` has `supplied` writable bytes and `returned`
             // is a valid output pointer. The pseudo-handle remains valid.
-            if unsafe {
+            unsafe {
                 K32EnumProcessModules(process, modules.as_mut_ptr(), supplied, &mut returned)
-            } == 0
-            {
-                return Err(platform_error("K32EnumProcessModules"));
             }
+            .ok()
+            .map_err(windows_error("K32EnumProcessModules"))?;
             if returned <= supplied {
-                modules.truncate(byte_count_to_modules(returned)?);
+                modules.truncate(module_count(returned));
                 return Ok(modules);
             }
             needed = returned;
         }
-        Err(ModuleError::Platform {
-            operation: "K32EnumProcessModules(changed repeatedly)",
-            code: 0,
-        })
+        Err(ModuleError::ModuleListChanged)
     }
 
-    fn byte_count_to_modules(bytes: u32) -> Result<usize, ModuleError> {
-        let bytes = usize::try_from(bytes).map_err(|_| ModuleError::AddressOverflow)?;
-        let width = size_of::<isize>();
-        bytes
-            .checked_add(width - 1)
-            .map(|rounded| rounded / width)
-            .ok_or(ModuleError::AddressOverflow)
+    fn module_count(bytes: u32) -> usize {
+        (bytes as usize).div_ceil(size_of::<HMODULE>())
     }
 
     fn candidate(
-        process: isize,
-        module: isize,
+        process: HANDLE,
+        module: HMODULE,
         index: usize,
     ) -> Result<ModuleCandidate, ModuleError> {
-        // SAFETY: all-zero is a valid initial representation for MODULEINFO.
-        let mut information: ModuleInfo = unsafe { zeroed() };
-        // SAFETY: `information` is a correctly sized writable MODULEINFO and
-        // `module` came from enumeration of `process`.
-        if unsafe {
-            K32GetModuleInformation(
-                process,
-                module,
-                &mut information,
-                size_of::<ModuleInfo>() as u32,
-            )
-        } == 0
-        {
-            return Err(platform_error("K32GetModuleInformation"));
+        let information = module_information(process, module)?;
+        let base = Address::new(information.lpBaseOfDll as usize);
+        if base.is_null() || information.SizeOfImage == 0 {
+            return Err(ModuleError::EmptyImage { index });
         }
-        let base = Address::new(information.base as usize);
-        if base.is_null() || information.image_size == 0 {
-            return Err(ModuleError::MissingImageField {
-                index,
-                field: "nonempty image range",
-            });
-        }
-        let image = base.checked_range(information.image_size as usize)?;
+        let image = base.checked_range(information.SizeOfImage as usize)?;
         let path = module_path(process, module, index)?;
+
         // Detect unload/reload or handle reuse while the path was copied.
-        // SAFETY: all-zero is a valid initial representation for MODULEINFO.
-        let mut final_information: ModuleInfo = unsafe { zeroed() };
-        // SAFETY: `final_information` is a correctly sized writable MODULEINFO
-        // and `module` came from enumeration of `process`.
-        if unsafe {
-            K32GetModuleInformation(
-                process,
-                module,
-                &mut final_information,
-                size_of::<ModuleInfo>() as u32,
-            )
-        } == 0
-        {
-            return Err(platform_error("K32GetModuleInformation(recheck)"));
-        }
-        if final_information.base != information.base
-            || final_information.image_size != information.image_size
-        {
-            return Err(ModuleError::Platform {
-                operation: "module changed during observation",
-                code: i64::try_from(index).unwrap_or(i64::MAX),
-            });
+        if module_information(process, module)? != information {
+            return Err(ModuleError::ImageChanged { index });
         }
         Ok(ModuleCandidate {
             id: ModuleId(base.get() as u64),
@@ -445,17 +372,35 @@ mod platform_modules {
         })
     }
 
-    fn module_path(process: isize, module: isize, index: usize) -> Result<PathBuf, ModuleError> {
-        let mut capacity = 260usize;
+    fn module_information(process: HANDLE, module: HMODULE) -> Result<MODULEINFO, ModuleError> {
+        let mut information = MODULEINFO::default();
+        // SAFETY: `information` is a writable MODULEINFO of the size passed,
+        // and `module` came from enumeration of `process`.
+        unsafe {
+            K32GetModuleInformation(
+                process,
+                module,
+                &mut information,
+                size_of::<MODULEINFO>() as u32,
+            )
+        }
+        .ok()
+        .map_err(windows_error("K32GetModuleInformation"))?;
+        Ok(information)
+    }
+
+    fn module_path(process: HANDLE, module: HMODULE, index: usize) -> Result<PathBuf, ModuleError> {
+        let mut capacity = MAX_PATH as usize;
         loop {
             let mut buffer = vec![0u16; capacity];
-            // SAFETY: `buffer` has `capacity` writable UTF-16 code units and
-            // `module` came from enumeration of `process`.
-            let written = unsafe {
-                K32GetModuleFileNameExW(process, module, buffer.as_mut_ptr(), capacity as u32)
-            } as usize;
+            // SAFETY: `module` came from enumeration of `process`, and the
+            // wrapper passes `buffer`'s length as its capacity.
+            let written = unsafe { K32GetModuleFileNameExW(process, module, &mut buffer) } as usize;
             if written == 0 {
-                return Err(platform_error("K32GetModuleFileNameExW"));
+                return Err(ModuleError::Windows {
+                    operation: "K32GetModuleFileNameExW",
+                    source: windows::core::Error::from_win32(),
+                });
             }
             if written < capacity {
                 buffer.truncate(written);
@@ -471,103 +416,77 @@ mod platform_modules {
         }
     }
 
-    fn platform_error(operation: &'static str) -> ModuleError {
-        ModuleError::Platform {
-            operation,
-            code: std::io::Error::last_os_error()
-                .raw_os_error()
-                .map(i64::from)
-                .unwrap_or(-1),
-        }
+    fn windows_error(operation: &'static str) -> impl FnOnce(windows::core::Error) -> ModuleError {
+        move |source| ModuleError::Windows { operation, source }
     }
 
-    pub(super) fn os_strings_match(first: &std::ffi::OsStr, second: &std::ffi::OsStr) -> bool {
+    pub(super) fn os_strings_match(first: &OsStr, second: &OsStr) -> bool {
         let first: Vec<u16> = first.encode_wide().collect();
         let second: Vec<u16> = second.encode_wide().collect();
-        let Ok(first_len) = i32::try_from(first.len()) else {
-            return false;
-        };
-        let Ok(second_len) = i32::try_from(second.len()) else {
-            return false;
-        };
-        // SAFETY: both pointers remain valid for their explicit lengths.
-        unsafe {
-            CompareStringOrdinal(first.as_ptr(), first_len, second.as_ptr(), second_len, 1) == 2
-        }
+        // SAFETY: both slices stay alive for the call, and the wrapper passes
+        // their lengths.
+        unsafe { CompareStringOrdinal(&first, &second, true) == CSTR_EQUAL }
     }
 }
 
 #[cfg(target_os = "macos")]
 mod platform_modules {
-    use std::ffi::{c_char, c_void, OsString};
+    use std::ffi::OsString;
     use std::os::unix::ffi::OsStringExt;
     use std::path::PathBuf;
 
+    use mach2::dyld::{
+        _dyld_get_image_header, _dyld_get_image_name, _dyld_get_image_vmaddr_slide,
+        _dyld_image_count,
+    };
     use mach2::kern_return::KERN_SUCCESS;
     use mach2::traps::mach_task_self;
     use mach2::vm::mach_vm_read_overwrite;
     use mach2::vm_types::{mach_vm_address_t, mach_vm_size_t};
 
-    use super::{Address, ModuleCandidate, ModuleError, ModuleId};
+    use super::{Address, MemoryError, ModuleCandidate, ModuleError, ModuleId};
 
     const MACHO_HEADER_SIZE: usize = 32;
     const LC_SEGMENT_64: u32 = 0x19;
     const MAX_LOAD_COMMAND_BYTES: usize = 1 << 20;
     const MAX_LOAD_COMMANDS: usize = 4_096;
     const MAX_PATH_BYTES: usize = 32_768;
-
-    // SAFETY: these declarations match dyld's public process-image query ABI.
-    // Each returned pointer is checked and its data is copied through Mach
-    // before the observation is accepted.
-    unsafe extern "C" {
-        fn _dyld_image_count() -> u32;
-        fn _dyld_get_image_header(index: u32) -> *const c_void;
-        fn _dyld_get_image_vmaddr_slide(index: u32) -> isize;
-        fn _dyld_get_image_name(index: u32) -> *const c_char;
-    }
+    /// Path reads stop at multiples of this so no single read spans two pages
+    /// (Apple pages are 4 KiB or 16 KiB).
+    const PATH_CHUNK_BYTES: usize = 4_096;
 
     pub(super) fn loaded_module_candidates(
         max_modules: usize,
     ) -> Result<Vec<ModuleCandidate>, ModuleError> {
         // SAFETY: dyld exposes a process-global observational image table.
-        let count = unsafe { _dyld_image_count() } as usize;
-        if count > max_modules {
+        let count = unsafe { _dyld_image_count() };
+        if count as usize > max_modules {
             return Err(ModuleError::CountLimit {
                 kind: "module",
-                actual: count,
+                actual: count as usize,
                 limit: max_modules,
             });
         }
-        let mut candidates = Vec::with_capacity(count);
-        for index in 0..count {
-            candidates.push(candidate(index)?);
-        }
+        let candidates = (0..count).map(candidate).collect::<Result<Vec<_>, _>>()?;
+
         // Detect index-table growth/shrinkage during collection. Per-image
         // identity is checked separately in `candidate`.
-        // SAFETY: dyld exposes a process-global observational image table; the
-        // result is used only to detect a concurrent table change.
-        if unsafe { _dyld_image_count() } as usize != count {
-            return Err(ModuleError::Platform {
-                operation: "dyld image table changed during enumeration",
-                code: 0,
-            });
+        // SAFETY: as above; the result is only compared with `count`.
+        if unsafe { _dyld_image_count() } != count {
+            return Err(ModuleError::ModuleListChanged);
         }
         Ok(candidates)
     }
 
-    fn candidate(index: usize) -> Result<ModuleCandidate, ModuleError> {
-        let dyld_index = u32::try_from(index).map_err(|_| ModuleError::AddressOverflow)?;
-        // SAFETY: `dyld_index` is below the image count captured immediately
-        // before enumeration. We copy all returned data into owned storage.
-        let header = unsafe { _dyld_get_image_header(dyld_index) };
-        if header.is_null() {
+    fn candidate(dyld_index: u32) -> Result<ModuleCandidate, ModuleError> {
+        let index = dyld_index as usize;
+        let (base, name, slide) = observe(dyld_index);
+        if base.is_null() {
             return Err(ModuleError::MissingImageField {
                 index,
                 field: "Mach-O header",
             });
         }
-        // SAFETY: same dyld image-table contract as above.
-        let name = unsafe { _dyld_get_image_name(dyld_index) };
         if name.is_null() {
             return Err(ModuleError::MissingImageField {
                 index,
@@ -575,27 +494,13 @@ mod platform_modules {
             });
         }
         let path = bounded_path(name, index)?;
-        // SAFETY: same dyld image-table contract as above.
-        let slide = unsafe { _dyld_get_image_vmaddr_slide(dyld_index) } as i64;
-        let image = image_range(header.cast::<u8>(), slide)?;
+        let image = image_range(base, slide)?;
+
         // A concurrent unload can shift dyld indices. Refuse to combine fields
         // from different images into one candidate.
-        // SAFETY: `dyld_index` was in range at the start of this observation;
-        // the result is compared only as an opaque identity value.
-        let final_header = unsafe { _dyld_get_image_header(dyld_index) };
-        // SAFETY: same bounded dyld image-table observation as above; the
-        // pointer is compared only and is not dereferenced here.
-        let final_name = unsafe { _dyld_get_image_name(dyld_index) };
-        // SAFETY: same bounded dyld image-table observation as above; the
-        // scalar result is compared with the previously observed slide.
-        let final_slide = unsafe { _dyld_get_image_vmaddr_slide(dyld_index) } as i64;
-        if final_header != header || final_name != name || final_slide != slide {
-            return Err(ModuleError::Platform {
-                operation: "dyld image changed during observation",
-                code: i64::try_from(index).unwrap_or(i64::MAX),
-            });
+        if observe(dyld_index) != (base, name, slide) {
+            return Err(ModuleError::ImageChanged { index });
         }
-        let base = Address::new(header as usize);
         Ok(ModuleCandidate {
             id: ModuleId(base.get() as u64),
             path,
@@ -604,16 +509,27 @@ mod platform_modules {
         })
     }
 
-    fn bounded_path(name: *const c_char, index: usize) -> Result<PathBuf, ModuleError> {
+    /// Returns dyld's header address, name address, and slide for an image.
+    fn observe(dyld_index: u32) -> (Address, Address, i64) {
+        // SAFETY: dyld bounds-checks the index, returning null or zero for an
+        // image that is no longer present. The results are copied as plain
+        // values and nothing is dereferenced here.
+        unsafe {
+            (
+                Address::new(_dyld_get_image_header(dyld_index) as usize),
+                Address::new(_dyld_get_image_name(dyld_index) as usize),
+                _dyld_get_image_vmaddr_slide(dyld_index) as i64,
+            )
+        }
+    }
+
+    fn bounded_path(name: Address, index: usize) -> Result<PathBuf, ModuleError> {
         let mut bytes = Vec::new();
         while bytes.len() < MAX_PATH_BYTES {
-            let address = (name as usize)
-                .checked_add(bytes.len())
-                .ok_or(ModuleError::AddressOverflow)?;
-            let page_remaining = 4_096 - (address & 4_095);
-            let amount = page_remaining.min(MAX_PATH_BYTES - bytes.len());
-            let mut chunk = vec![0u8; amount];
-            read_self(address, &mut chunk, "mach_vm_read_overwrite(image path)")?;
+            let address = name.checked_add(bytes.len())?;
+            let page_remaining = PATH_CHUNK_BYTES - address.get() % PATH_CHUNK_BYTES;
+            let mut chunk = vec![0u8; page_remaining.min(MAX_PATH_BYTES - bytes.len())];
+            read_self(address, &mut chunk)?;
             if let Some(nul) = chunk.iter().position(|byte| *byte == 0) {
                 bytes.extend_from_slice(&chunk[..nul]);
                 return Ok(PathBuf::from(OsString::from_vec(bytes)));
@@ -626,13 +542,9 @@ mod platform_modules {
         })
     }
 
-    fn image_range(header: *const u8, slide: i64) -> Result<super::AddressRange, ModuleError> {
+    fn image_range(header: Address, slide: i64) -> Result<super::AddressRange, ModuleError> {
         let mut header_bytes = [0u8; MACHO_HEADER_SIZE];
-        read_self(
-            header as usize,
-            &mut header_bytes,
-            "mach_vm_read_overwrite(Mach-O header)",
-        )?;
+        read_self(header, &mut header_bytes)?;
         if u32_at(&header_bytes, 0)? != 0xfeed_facf {
             return Err(ModuleError::Malformed {
                 context: "dyld Mach-O magic",
@@ -661,17 +573,10 @@ mod platform_modules {
         }
         let mut commands = vec![0u8; command_bytes];
         if command_bytes != 0 {
-            let source = (header as usize)
-                .checked_add(MACHO_HEADER_SIZE)
-                .ok_or(ModuleError::AddressOverflow)?;
-            read_self(
-                source,
-                &mut commands,
-                "mach_vm_read_overwrite(Mach-O load commands)",
-            )?;
+            read_self(header.checked_add(MACHO_HEADER_SIZE)?, &mut commands)?;
         }
 
-        let image_start = Address::new(header as usize);
+        let image_start = header;
         let mut image_end = image_start;
         let mut found_header_segment = false;
         let mut cursor = 0usize;
@@ -733,13 +638,9 @@ mod platform_modules {
             .map_err(Into::into)
     }
 
-    fn read_self(
-        address: usize,
-        output: &mut [u8],
-        operation: &'static str,
-    ) -> Result<(), ModuleError> {
+    fn read_self(address: Address, output: &mut [u8]) -> Result<(), ModuleError> {
         let source =
-            mach_vm_address_t::try_from(address).map_err(|_| ModuleError::AddressOverflow)?;
+            mach_vm_address_t::try_from(address.get()).map_err(|_| ModuleError::AddressOverflow)?;
         let destination = mach_vm_address_t::try_from(output.as_mut_ptr() as usize)
             .map_err(|_| ModuleError::AddressOverflow)?;
         let size =
@@ -757,16 +658,17 @@ mod platform_modules {
             )
         };
         if result != KERN_SUCCESS {
-            return Err(ModuleError::Platform {
-                operation,
-                code: i64::from(result),
+            return Err(ModuleError::Mach {
+                operation: "mach_vm_read_overwrite",
+                code: result,
             });
         }
         if transferred != size {
-            return Err(ModuleError::Platform {
-                operation,
-                code: i64::try_from(transferred).unwrap_or(i64::MAX),
-            });
+            return Err(MemoryError::PartialRead {
+                expected: output.len(),
+                actual: transferred as usize,
+            }
+            .into());
         }
         Ok(())
     }

@@ -37,6 +37,9 @@ mach2 = { git = "https://github.com/JohnTitor/mach2", rev = "3cec3b366f47b05b6f2
 version = "0.52"
 features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_System_SystemInformation",
     "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
 ]
