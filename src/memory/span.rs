@@ -1,13 +1,12 @@
 //! Validated, non-borrowing views of foreign contiguous containers.
 
 use std::mem::{align_of, size_of};
-use std::ptr::NonNull;
 
 use thiserror::Error;
 
 use super::{
-    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, ForeignMut, ForeignRef,
-    MemoryError, MemoryMap, DEFAULT_MAX_REGIONS,
+    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, MemoryError, MemoryMap,
+    DEFAULT_MAX_REGIONS,
 };
 
 /// Accepted representations of an empty foreign vector.
@@ -266,68 +265,6 @@ impl ForeignSpan {
         // scope's validated writable span, and the caller guarantees that
         // replacing all element bytes preserves host invariants.
         unsafe { scope.write_bytes_from(self.begin, bytes) }.map_err(ForeignSpanError::Memory)
-    }
-
-    /// Converts this snapshot into a shared slice capability.
-    ///
-    /// # Safety
-    ///
-    /// The element range must be one live allocation containing initialized,
-    /// valid `T` values for `'scope`. It must remain immovable and readable,
-    /// and ordinary shared-reference aliasing and synchronization rules apply.
-    pub unsafe fn foreign_slice<'a, T, M: DirectMemoryAccess + ?Sized>(
-        self,
-        scope: &'a DirectMemoryScope<'_, M>,
-    ) -> Result<ForeignRef<'a, [T]>, ForeignSpanError> {
-        self.check_type::<T>()?;
-        self.check_access(Access::READ)?;
-        if let Some(range) = self.range() {
-            scope
-                .check_range(range, Access::READ, DEFAULT_MAX_REGIONS)
-                .map_err(ForeignSpanError::Memory)?;
-        }
-        let pointer = self.slice_pointer::<T>();
-        // SAFETY: the caller establishes allocation, initialization, lifetime,
-        // and aliasing validity. Empty slices use a non-null aligned pointer.
-        let slice = unsafe { std::slice::from_raw_parts(pointer.as_ptr(), self.len) };
-        Ok(ForeignRef::from(slice))
-    }
-
-    /// Converts this snapshot into an exclusive slice capability.
-    ///
-    /// # Safety
-    ///
-    /// The element range must be one live allocation containing initialized,
-    /// valid `T` values for `'scope`, with exclusive access for that lifetime.
-    /// Ordinary mutable-reference move, drop, and replacement operations must
-    /// also be valid for the host container.
-    pub unsafe fn foreign_slice_mut<'a, T, M: DirectMemoryAccess + ?Sized>(
-        self,
-        scope: &'a mut DirectMemoryScope<'_, M>,
-    ) -> Result<ForeignMut<'a, [T]>, ForeignSpanError> {
-        self.check_type::<T>()?;
-        self.check_access(Access::READ | Access::WRITE)?;
-        if let Some(range) = self.range() {
-            scope
-                .check_range(range, Access::READ | Access::WRITE, DEFAULT_MAX_REGIONS)
-                .map_err(ForeignSpanError::Memory)?;
-        }
-        let pointer = self.slice_pointer::<T>();
-        // SAFETY: the caller establishes one allocation and exclusive access;
-        // empty slices use a non-null aligned pointer.
-        let slice = unsafe { std::slice::from_raw_parts_mut(pointer.as_ptr(), self.len) };
-        Ok(ForeignMut::from(slice))
-    }
-
-    fn slice_pointer<T>(self) -> NonNull<T> {
-        if self.is_empty() {
-            NonNull::dangling()
-        } else {
-            // SAFETY: construction validation rejects null `begin` pointers
-            // for non-empty spans. Alignment for `T` is checked by callers
-            // before this helper is reached.
-            unsafe { NonNull::new_unchecked(self.begin.get() as *mut T) }
-        }
     }
 
     fn element_address<T>(
@@ -1002,70 +939,6 @@ mod tests {
                 actual: 5,
             }))
         );
-    }
-
-    #[test]
-    fn unsafe_slice_capabilities_cover_stable_single_allocation() {
-        let mut elements = [10_u32, 20, 30];
-        let begin = elements.as_mut_ptr() as usize;
-        let metadata = [begin, begin + size_of::<u32>() * elements.len(), begin + 16];
-        let layout = layout();
-        let memory = StableMemory(vec![
-            region(&metadata, Access::READ),
-            region(&elements, Access::READ | Access::WRITE),
-        ]);
-        let vector = Address::new(metadata.as_ptr() as usize);
-        unsafe {
-            super::super::with_direct_memory_scope(&memory, |scope| {
-                let span =
-                    ForeignSpan::from_scope(scope, vector, layout, Access::READ | Access::WRITE)
-                        .unwrap();
-                let mut slice = span.foreign_slice_mut::<u32, _>(scope).unwrap();
-                slice[0] = 99;
-            })
-        }
-        assert_eq!(elements[0], 99);
-    }
-
-    #[test]
-    fn shared_and_empty_slice_capabilities_are_validated() {
-        let elements = [10_u32, 20, 30];
-        let begin = elements.as_ptr() as usize;
-        let metadata = [begin, begin + 12, begin + 12];
-        let memory = StableMemory(vec![
-            region(&metadata, Access::READ),
-            region(&elements, Access::READ),
-        ]);
-        unsafe {
-            super::super::with_direct_memory_scope(&memory, |scope| {
-                let span = ForeignSpan::from_scope(
-                    scope,
-                    Address::new(metadata.as_ptr() as usize),
-                    layout(),
-                    Access::READ,
-                )
-                .unwrap();
-                let slice = span.foreign_slice::<u32, _>(scope).unwrap();
-                assert_eq!(&*slice, &elements);
-            })
-        }
-
-        let empty_metadata = [0_usize; 3];
-        let empty_memory = StableMemory(vec![region(&empty_metadata, Access::READ)]);
-        unsafe {
-            super::super::with_direct_memory_scope(&empty_memory, |scope| {
-                let span = ForeignSpan::from_scope(
-                    scope,
-                    Address::new(empty_metadata.as_ptr() as usize),
-                    layout(),
-                    Access::READ,
-                )
-                .unwrap();
-                let empty = span.foreign_slice::<u32, _>(scope).unwrap();
-                assert!(empty.is_empty());
-                assert!(!empty.as_ptr().is_null());
-            })
-        }
     }
 
     #[test]

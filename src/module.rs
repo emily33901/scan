@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 use crate::memory::{
-    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, ForeignRef,
-    ForeignReferenceError, MemoryError,
+    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, MemoryError,
 };
 
 pub use crate::memory::ModuleId;
@@ -86,59 +85,6 @@ impl LoadedModule {
 
     pub fn section(&self, name: &str) -> Option<&Section> {
         self.sections.iter().find(|section| section.name == name)
-    }
-
-    /// Borrows one of this snapshot's sections as a foreign byte slice.
-    ///
-    /// The supplied `section` must be the actual reference returned by this
-    /// module's [`Self::section`] or [`Self::executable_sections`] methods. A
-    /// separately constructed or cloned `Section`, even with identical
-    /// fields, is rejected.
-    ///
-    /// # Safety
-    ///
-    /// The complete section must remain one live allocation containing
-    /// initialized bytes for `'a`, and it must remain mapped, readable,
-    /// immovable, and free of mutation or data races that would violate an
-    /// ordinary shared slice reference. In particular, the image must not be
-    /// unloaded or reprotected until the returned lease is dropped.
-    pub unsafe fn lease_section_scoped<'a, M: DirectMemoryAccess + ?Sized>(
-        &self,
-        scope: &'a DirectMemoryScope<'_, M>,
-        section: &Section,
-    ) -> Result<ForeignRef<'a, [u8]>, ModuleError> {
-        if !self
-            .sections
-            .iter()
-            .any(|owned| std::ptr::eq(owned, section))
-        {
-            return Err(ModuleError::SectionNotOwned);
-        }
-        if !self.contains_range(section.range) {
-            return Err(ModuleError::SectionOutsideImage {
-                section: section.range,
-                image: self.image,
-            });
-        }
-        if !section.access.contains(Access::READ) {
-            return Err(ModuleError::Memory(MemoryError::PermissionDenied {
-                address: section.range.start(),
-                required: Access::READ,
-                actual: section.access,
-            }));
-        }
-        let len = section.range.len();
-        if len > isize::MAX as usize {
-            return Err(ModuleError::ByteLimit {
-                kind: "section lease",
-                actual: len,
-                limit: isize::MAX as usize,
-            });
-        }
-        // SAFETY: delegated to this method's documented caller contract. The
-        // centralized capability constructor performs the range checks and
-        // raw slice conversion.
-        Ok(unsafe { scope.foreign_slice(section.range.start(), len)? })
     }
 
     pub fn scan_first_scoped<M: DirectMemoryAccess + ?Sized>(
@@ -298,8 +244,6 @@ impl ModuleMap {
 pub enum ModuleError {
     #[error("memory access failed")]
     Memory(#[from] MemoryError),
-    #[error("foreign section lease validation failed")]
-    ForeignReference(#[from] ForeignReferenceError),
     #[error("unsupported or invalid image magic {magic:#x}")]
     InvalidMagic { magic: u32 },
     #[error("image architecture {actual:#x} does not match this target")]
@@ -323,8 +267,6 @@ pub enum ModuleError {
         section: AddressRange,
         image: AddressRange,
     },
-    #[error("section is not owned by this module snapshot")]
-    SectionNotOwned,
     #[error("module name {name} is ambiguous")]
     AmbiguousName { name: String },
     #[error("module observation operation {operation} failed with code {code}")]
@@ -1841,46 +1783,6 @@ mod tests {
         };
         assert!(map.module_containing(Address::new(0x1050)).is_some());
         assert!(map.module_containing(Address::new(0x1800)).is_none());
-    }
-
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
-    #[test]
-    fn section_lease_borrows_owned_section_and_rejects_clone() {
-        use crate::memory::ProcessMemory;
-
-        let (bytes, candidate) = pe_fixture();
-        let mut read = |address: Address, output: &mut [u8]| {
-            let offset = address.get() - bytes.as_ptr() as usize;
-            output.copy_from_slice(&bytes[offset..offset + output.len()]);
-            Ok(())
-        };
-        let mut module = parse_candidate(&candidate, ModuleLimits::default(), &mut read).unwrap();
-        let copied = module.sections[0].clone();
-        let memory = ProcessMemory::new();
-
-        // SAFETY: `bytes` owns the complete immutable section storage and
-        // remains live and immovable until both leases are dropped.
-        unsafe {
-            memory.with_scope(|scope| {
-                let lease = module
-                    .lease_section_scoped(scope, &module.sections[0])
-                    .unwrap();
-                assert_eq!(&*lease, &[0xaa, 0xbb, 0xaa, 0xbb]);
-                assert!(matches!(
-                    module.lease_section_scoped(scope, &copied),
-                    Err(ModuleError::SectionNotOwned)
-                ));
-                module.sections[0].access = Access::EXECUTE;
-                assert!(matches!(
-                    module.lease_section_scoped(scope, &module.sections[0]),
-                    Err(ModuleError::Memory(MemoryError::PermissionDenied {
-                        required: Access::READ,
-                        actual: Access::EXECUTE,
-                        ..
-                    }))
-                ));
-            });
-        }
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]
