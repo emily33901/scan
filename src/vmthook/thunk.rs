@@ -1,30 +1,29 @@
-use cranelift::prelude::*;
-use cranelift_jit::{JITBuilder, JITModule};
-use cranelift_module::Module;
-use parking_lot::Mutex;
 use std::{
     panic::{catch_unwind, AssertUnwindSafe},
+    ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
         OnceLock,
     },
 };
 
-#[derive(Debug)]
-pub(super) enum TrampolineError {
-    Initialization(String),
-    Compilation(String),
-    Finalization(String),
-}
+use cranelift::prelude::*;
+use cranelift_jit::{JITBuilder, JITModule};
+use cranelift_module::{Module, ModuleError};
+use parking_lot::Mutex;
+use paste::paste;
+use thiserror::Error;
 
-impl std::fmt::Display for TrampolineError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Initialization(message)
-            | Self::Compilation(message)
-            | Self::Finalization(message) => formatter.write_str(message),
-        }
-    }
+/// Failure to generate a hook trampoline.
+#[derive(Debug, Error)]
+#[non_exhaustive]
+pub enum TrampolineError {
+    #[error("failed to initialize the trampoline JIT: {0}")]
+    Initialization(String),
+    #[error("failed to compile a trampoline")]
+    Compilation(#[source] ModuleError),
+    #[error("failed to finalize a trampoline")]
+    Finalization(#[source] ModuleError),
 }
 
 mod sealed {
@@ -33,14 +32,11 @@ mod sealed {
     pub trait PostHook<R, T, Args> {}
 }
 
-#[doc(hidden)]
-pub trait DispatchControl: Send + Sync {
-    fn context_address(&self) -> *const ();
-    fn dispatcher_address(&self) -> *const ();
-    fn thunk_cranelift_sig(&self, module: &mut JITModule) -> Signature;
-    fn original_cranelift_sig(&self, module: &mut JITModule) -> Signature;
-}
-
+/// Internal dispatch contract for [`crate::install_pre_hook`].
+///
+/// This trait is public only because it occurs in the public constructor's
+/// bounds. Implementations are sealed to closures with one of the supported
+/// hook ABIs.
 #[doc(hidden)]
 pub trait ThunkablePreHook<R, T, Args>:
     sealed::PreHook<R, T, Args> + Send + Sync + 'static
@@ -49,7 +45,7 @@ where
     T: 'static,
     Args: 'static,
 {
-    unsafe fn into_dispatch(self, original: *const ()) -> Box<dyn DispatchControl>;
+    unsafe fn into_dispatch(self, original: *const ()) -> Dispatch;
 }
 
 /// Internal dispatch contract for [`crate::install_post_hook`].
@@ -65,7 +61,61 @@ where
     T: 'static,
     Args: 'static,
 {
-    unsafe fn into_dispatch(self, original: *const ()) -> Box<dyn DispatchControl>;
+    unsafe fn into_dispatch(self, original: *const ()) -> Dispatch;
+}
+
+/// A boxed hook context and the `extern "C"` dispatcher that receives it.
+///
+/// The dispatcher takes a pointer to the context followed by the hooked
+/// method's own parameters, so a trampoline only prepends the context.
+#[doc(hidden)]
+pub struct Dispatch {
+    context: Box<dyn Send + Sync>,
+    dispatcher: *const (),
+    original_signature: fn(&JITModule) -> Signature,
+}
+
+impl Dispatch {
+    /// # Safety
+    ///
+    /// `original` must be a function of type `F`, and `dispatcher` an
+    /// `extern "C"` function taking `*const DispatchContext<F, H>` followed by
+    /// `F`'s parameters and returning `F`'s result.
+    unsafe fn new<F: HookFn, H: Send + Sync + 'static>(
+        original: *const (),
+        handler: H,
+        dispatcher: *const (),
+    ) -> Self {
+        // SAFETY: the caller guarantees that `original` is a function of type
+        // `F`, which is a pointer-sized function pointer.
+        let original = unsafe { std::mem::transmute_copy::<*const (), F>(&original) };
+        Self {
+            context: Box::new(DispatchContext {
+                state: DispatchState::default(),
+                original,
+                handler,
+            }),
+            dispatcher,
+            original_signature: F::signature,
+        }
+    }
+
+    fn context_address(&self) -> *const () {
+        ptr::from_ref(&*self.context).cast()
+    }
+}
+
+/// What a dispatcher needs: the captured original and the handler.
+struct DispatchContext<F, H> {
+    state: DispatchState,
+    original: F,
+    handler: H,
+}
+
+/// An `extern "C"` method pointer type a hook can wrap.
+trait HookFn: Copy + Send + Sync + 'static {
+    /// The method's Cranelift signature.
+    fn signature(module: &JITModule) -> Signature;
 }
 
 struct BusyGuard<'a>(&'a AtomicBool);
@@ -95,425 +145,278 @@ impl DispatchState {
         (!self.panicked.load(Ordering::Acquire)).then_some(guard)
     }
 
-    fn mark_panicked(&self) {
-        self.panicked.store(true, Ordering::Release);
+    /// Runs a claimed handler, permanently disabling it if it panics.
+    fn run<T>(&self, handler: impl FnOnce() -> T) -> Option<T> {
+        catch_unwind(AssertUnwindSafe(handler))
+            .map_err(|payload| {
+                self.panicked.store(true, Ordering::Release);
+                // A panic payload may itself panic while being dropped. Never
+                // let that second panic cross the generated extern boundary.
+                std::mem::forget(payload);
+            })
+            .ok()
     }
 }
 
-use paste::paste;
-
-macro_rules! impl_func {
-    ($($args:ident: $Args:ident),*) => {
+macro_rules! impl_hooks {
+    ($($arg:ident: $Arg:ident),*) => {
         paste! {
-            type [<_RawFunc $($Args )*>]<TRet, TThis, $($Args,)*> =
-                unsafe extern "C" fn(*mut TThis, $($Args,)*) -> TRet;
+            type [<RawMethod $($Arg)*>]<R, T, $($Arg,)*> = unsafe extern "C" fn(*mut T, $($Arg,)*) -> R;
 
-            struct [<_DispatchContext $($Args )*>]<TClosure, TRet, TThis, $($Args,)*> {
-                state: DispatchState,
-                original_fn: [<_RawFunc $($Args )*>]<TRet, TThis, $($Args,)*>,
-                handler: TClosure,
+            impl<R, T, $($Arg,)*> HookFn for [<RawMethod $($Arg)*>]<R, T, $($Arg,)*>
+            where
+                R: AsCraneliftAbi + 'static,
+                T: 'static,
+                $($Arg: AsCraneliftAbi + 'static,)*
+            {
+                fn signature(module: &JITModule) -> Signature {
+                    let pointer = module.target_config().pointer_type();
+                    let mut signature = module.make_signature();
+                    signature.params.push(AbiParam::new(pointer));
+                    $(signature.params.push($Arg::as_cranelift_abi(pointer));)*
+                    signature.returns.push(R::as_cranelift_abi(pointer));
+                    signature
+                }
             }
 
-            impl<TClosure, TRet, TThis, $($Args,)*> DispatchControl
-                for [<_DispatchContext $($Args )*>]<TClosure, TRet, TThis, $($Args,)*>
+            impl<R, T, $($Arg,)* H> sealed::PreHook<R, T, ($($Arg,)*)> for H
             where
-                TRet: 'static + AsCraneliftAbi,
-                TThis: 'static,
-                $($Args: Copy + 'static + AsCraneliftAbi,)*
-                TClosure: Fn(&TThis, $($Args,)*) + Send + Sync + 'static,
-            {
-                fn context_address(&self) -> *const () {
-                    (self as *const Self).cast()
-                }
+                H: Fn(&T, $($Arg,)*),
+            {}
 
-                fn dispatcher_address(&self) -> *const () {
-                    unsafe extern "C" fn dispatch<TClosure, TRet, TThis, $($Args,)*>(
-                        context: *const [<_DispatchContext $($Args )*>]<TClosure, TRet, TThis, $($Args,)*>,
-                        this: *mut TThis,
-                        $($args: $Args,)*
-                    ) -> TRet
+            impl<R, T, $($Arg,)* H> ThunkablePreHook<R, T, ($($Arg,)*)> for H
+            where
+                R: AsCraneliftAbi + 'static,
+                T: 'static,
+                $($Arg: Copy + AsCraneliftAbi + 'static,)*
+                H: Fn(&T, $($Arg,)*) + Send + Sync + 'static,
+            {
+                unsafe fn into_dispatch(self, original: *const ()) -> Dispatch {
+                    unsafe extern "C" fn dispatch<R, T, $($Arg,)* H>(
+                        context: *const DispatchContext<[<RawMethod $($Arg)*>]<R, T, $($Arg,)*>, H>,
+                        this: *mut T,
+                        $($arg: $Arg,)*
+                    ) -> R
                     where
-                        TThis: 'static,
-                        $($Args: Copy + 'static,)*
-                        TClosure: Fn(&TThis, $($Args,)*) + Send + Sync + 'static,
+                        $($Arg: Copy,)*
+                        H: Fn(&T, $($Arg,)*),
                     {
-                        // SAFETY: every generated trampoline embeds the stable address of its
-                        // boxed dispatch context, and the hook registry keeps that box alive for
-                        // the rest of the process.
+                        // SAFETY: every trampoline embeds the address of its boxed
+                        // context, which the hook registry keeps alive for the rest
+                        // of the process.
                         let context = unsafe { &*context };
-                        // Keep exclusivity through the original call so original-driven reentry
-                        // bypasses the handler.
-                        if let Some(_busy) = context.state.enter() {
-                            // DEFERRED(vmthook): expose a raw receiver before supporting concurrent
-                            // handlers; `&TThis` relies on the current exclusive, non-mutating contract.
-                            let handler_result = catch_unwind(AssertUnwindSafe(|| {
-                                // SAFETY: the hooked ABI requires `this` to designate a live `TThis`
-                                // for the duration of the call. The busy guard admits only one
-                                // handler, and the handler contract permits shared, non-mutating
-                                // access only.
-                                (context.handler)(unsafe { &*this }, $($args,)*);
-                            }));
-                            if let Err(payload) = handler_result {
-                                context.state.mark_panicked();
-                                // A panic payload may itself panic while being dropped. Never let
-                                // that second panic cross the generated extern boundary.
-                                std::mem::forget(payload);
-                            }
-                            // The pre-hook cannot suppress or duplicate the captured original call.
-                            // SAFETY: `original_fn` was constructed from the executable vtable entry
-                            // for this exact advertised ABI, and the trampoline forwards the
-                            // receiver and arguments unchanged.
-                            return unsafe { (context.original_fn)(this, $($args,)*) };
+                        // The guard lives until after the original returns, so
+                        // original-driven reentry bypasses the handler too.
+                        let busy = context.state.enter();
+                        if busy.is_some() {
+                            context.state.run(|| {
+                                // SAFETY: the hooked ABI requires `this` to designate
+                                // a live `T` for the call. The busy guard admits only
+                                // one handler, and the handler contract permits
+                                // shared, non-mutating access only.
+                                (context.handler)(unsafe { &*this }, $($arg,)*)
+                            });
                         }
-                        // SAFETY: as above; the handler is bypassed.
-                        unsafe { (context.original_fn)(this, $($args,)*) }
+                        // SAFETY: `original` was built from the executable vtable
+                        // entry for this exact advertised ABI, and the receiver and
+                        // arguments are forwarded unchanged.
+                        unsafe { (context.original)(this, $($arg,)*) }
                     }
 
-                    dispatch::<TClosure, TRet, TThis, $($Args,)*> as *const ()
-                }
-
-                fn thunk_cranelift_sig(&self, module: &mut JITModule) -> Signature {
-                    let mut signature = module.make_signature();
-                    signature.returns.push(cranelift_abi::<TRet>());
-                    signature.params.push(AbiParam::new(module.target_config().pointer_type()));
-                    signature.params.push(cranelift_abi::<*mut TThis>());
-                    $(signature.params.push(cranelift_abi::<$Args>());)*
-                    signature
-                }
-
-                fn original_cranelift_sig(&self, module: &mut JITModule) -> Signature {
-                    let mut signature = module.make_signature();
-                    signature.returns.push(cranelift_abi::<TRet>());
-                    signature.params.push(cranelift_abi::<*mut TThis>());
-                    $(signature.params.push(cranelift_abi::<$Args>());)*
-                    signature
+                    // SAFETY: the caller guarantees that `original` has this hook's
+                    // signature, which `dispatch` extends with the context pointer.
+                    unsafe {
+                        Dispatch::new::<[<RawMethod $($Arg)*>]<R, T, $($Arg,)*>, H>(
+                            original,
+                            self,
+                            dispatch::<R, T, $($Arg,)* H> as *const (),
+                        )
+                    }
                 }
             }
 
-            impl<TClosure, TRet, TThis, $($Args,)*>
-                ThunkablePreHook<TRet, TThis, ($($Args,)*)> for TClosure
+            impl<R, T, $($Arg,)* H> sealed::PostHook<R, T, ($($Arg,)*)> for H
             where
-                TRet: 'static + AsCraneliftAbi,
-                TThis: 'static,
-                $($Args: Copy + 'static + AsCraneliftAbi,)*
-                TClosure: Fn(&TThis, $($Args,)*) + Send + Sync + 'static,
-            {
-                unsafe fn into_dispatch(self, original: *const ()) -> Box<dyn DispatchControl> {
-                    Box::new([<_DispatchContext $($Args )*>] {
-                        state: DispatchState::default(),
-                        // SAFETY: the caller guarantees that `original` is an executable function
-                        // with the generated `extern "C"` signature for `TRet`, `TThis`, and Args.
-                        original_fn: unsafe {
-                            std::mem::transmute::<
-                                *const (),
-                                [<_RawFunc $($Args )*>]<TRet, TThis, $($Args,)*>,
-                            >(original)
-                        },
-                        handler: self,
-                    })
-                }
-            }
-
-            impl<TClosure, TRet, TThis, $($Args,)*>
-                sealed::PreHook<TRet, TThis, ($($Args,)*)> for TClosure
-            where
-                TRet: 'static + AsCraneliftAbi,
-                TThis: 'static,
-                $($Args: Copy + 'static + AsCraneliftAbi,)*
-                TClosure: Fn(&TThis, $($Args,)*) + Send + Sync + 'static,
+                H: Fn(&T, $($Arg,)* R) -> R,
             {}
 
-            struct [<_PostDispatchContext $($Args )*>]<TClosure, TRet, TThis, $($Args,)*> {
-                state: DispatchState,
-                original_fn: [<_RawFunc $($Args )*>]<TRet, TThis, $($Args,)*>,
-                handler: TClosure,
-            }
-
-            impl<TClosure, TRet, TThis, $($Args,)*> DispatchControl
-                for [<_PostDispatchContext $($Args )*>]<TClosure, TRet, TThis, $($Args,)*>
+            impl<R, T, $($Arg,)* H> ThunkablePostHook<R, T, ($($Arg,)*)> for H
             where
-                TRet: Copy + 'static + AsCraneliftAbi,
-                TThis: 'static,
-                $($Args: Copy + 'static + AsCraneliftAbi,)*
-                TClosure: Fn(&TThis, $($Args,)* TRet) -> TRet + Send + Sync + 'static,
+                R: Copy + AsCraneliftAbi + 'static,
+                T: 'static,
+                $($Arg: Copy + AsCraneliftAbi + 'static,)*
+                H: Fn(&T, $($Arg,)* R) -> R + Send + Sync + 'static,
             {
-                fn context_address(&self) -> *const () {
-                    (self as *const Self).cast()
-                }
-
-                fn dispatcher_address(&self) -> *const () {
-                    unsafe extern "C" fn dispatch<TClosure, TRet, TThis, $($Args,)*>(
-                        context: *const [<_PostDispatchContext $($Args )*>]<TClosure, TRet, TThis, $($Args,)*>,
-                        this: *mut TThis,
-                        $($args: $Args,)*
-                    ) -> TRet
+                unsafe fn into_dispatch(self, original: *const ()) -> Dispatch {
+                    unsafe extern "C" fn dispatch<R, T, $($Arg,)* H>(
+                        context: *const DispatchContext<[<RawMethod $($Arg)*>]<R, T, $($Arg,)*>, H>,
+                        this: *mut T,
+                        $($arg: $Arg,)*
+                    ) -> R
                     where
-                        TRet: Copy,
-                        TThis: 'static,
-                        $($Args: Copy + 'static,)*
-                        TClosure: Fn(&TThis, $($Args,)* TRet) -> TRet + Send + Sync + 'static,
+                        R: Copy,
+                        $($Arg: Copy,)*
+                        H: Fn(&T, $($Arg,)* R) -> R,
                     {
-                        // SAFETY: every generated trampoline embeds the stable address of its
-                        // boxed dispatch context, and the hook registry keeps that box alive for
-                        // the rest of the process.
+                        // SAFETY: as in the pre-hook dispatcher.
                         let context = unsafe { &*context };
-                        // Keep exclusivity through the original and post-transform so original-
-                        // and handler-driven reentry bypasses the handler without blocking.
-                        let Some(_busy) = context.state.enter() else {
-                            // SAFETY: `original_fn` was constructed from the executable vtable
-                            // entry for this exact advertised ABI, and the trampoline forwards
-                            // the receiver and arguments unchanged.
-                            return unsafe { (context.original_fn)(this, $($args,)*) };
-                        };
-                        // SAFETY: as above. Its return is copied so panic fallback retains the
-                        // original value while the handler receives its own copy.
-                        let original_result = unsafe { (context.original_fn)(this, $($args,)*) };
-                        // DEFERRED(vmthook): expose a raw receiver before supporting concurrent
-                        // handlers; `&TThis` relies on the current exclusive, non-mutating contract.
-                        let handler_result = catch_unwind(AssertUnwindSafe(|| {
-                            // SAFETY: the post-hook contract requires `this` to designate a live
-                            // `TThis` after the original returns. The busy guard admits only one
-                            // handler, and the handler contract permits shared, non-mutating access.
-                            (context.handler)(unsafe { &*this }, $($args,)* original_result)
-                        }));
-                        handler_result.unwrap_or_else(|payload| {
-                            context.state.mark_panicked();
-                            // A panic payload may itself panic while being dropped. Never let
-                            // that second panic cross the generated extern boundary.
-                            std::mem::forget(payload);
-                            original_result
-                        })
+                        // The guard lives through the original and the transform,
+                        // so reentry from either bypasses the handler.
+                        let busy = context.state.enter();
+                        // SAFETY: as in the pre-hook dispatcher. The result is
+                        // copied so a panicking handler can fall back to it.
+                        let original_result = unsafe { (context.original)(this, $($arg,)*) };
+                        if busy.is_none() {
+                            return original_result;
+                        }
+                        context
+                            .state
+                            .run(|| {
+                                // SAFETY: the post-hook contract requires `this` to
+                                // designate a live `T` after the original returns.
+                                // The busy guard admits only one handler, and the
+                                // handler contract permits shared, non-mutating
+                                // access only.
+                                (context.handler)(unsafe { &*this }, $($arg,)* original_result)
+                            })
+                            .unwrap_or(original_result)
                     }
 
-                    dispatch::<TClosure, TRet, TThis, $($Args,)*> as *const ()
-                }
-
-                fn thunk_cranelift_sig(&self, module: &mut JITModule) -> Signature {
-                    let mut signature = module.make_signature();
-                    signature.returns.push(cranelift_abi::<TRet>());
-                    signature.params.push(AbiParam::new(module.target_config().pointer_type()));
-                    signature.params.push(cranelift_abi::<*mut TThis>());
-                    $(signature.params.push(cranelift_abi::<$Args>());)*
-                    signature
-                }
-
-                fn original_cranelift_sig(&self, module: &mut JITModule) -> Signature {
-                    let mut signature = module.make_signature();
-                    signature.returns.push(cranelift_abi::<TRet>());
-                    signature.params.push(cranelift_abi::<*mut TThis>());
-                    $(signature.params.push(cranelift_abi::<$Args>());)*
-                    signature
+                    // SAFETY: the caller guarantees that `original` has this hook's
+                    // signature, which `dispatch` extends with the context pointer.
+                    unsafe {
+                        Dispatch::new::<[<RawMethod $($Arg)*>]<R, T, $($Arg,)*>, H>(
+                            original,
+                            self,
+                            dispatch::<R, T, $($Arg,)* H> as *const (),
+                        )
+                    }
                 }
             }
-
-            impl<TClosure, TRet, TThis, $($Args,)*>
-                ThunkablePostHook<TRet, TThis, ($($Args,)*)> for TClosure
-            where
-                TRet: Copy + 'static + AsCraneliftAbi,
-                TThis: 'static,
-                $($Args: Copy + 'static + AsCraneliftAbi,)*
-                TClosure: Fn(&TThis, $($Args,)* TRet) -> TRet + Send + Sync + 'static,
-            {
-                unsafe fn into_dispatch(self, original: *const ()) -> Box<dyn DispatchControl> {
-                    Box::new([<_PostDispatchContext $($Args )*>] {
-                        state: DispatchState::default(),
-                        // SAFETY: the caller guarantees that `original` is an executable function
-                        // with the generated `extern "C"` signature for `TRet`, `TThis`, and Args.
-                        original_fn: unsafe {
-                            std::mem::transmute::<
-                                *const (),
-                                [<_RawFunc $($Args )*>]<TRet, TThis, $($Args,)*>,
-                            >(original)
-                        },
-                        handler: self,
-                    })
-                }
-            }
-
-            impl<TClosure, TRet, TThis, $($Args,)*>
-                sealed::PostHook<TRet, TThis, ($($Args,)*)> for TClosure
-            where
-                TRet: Copy + 'static + AsCraneliftAbi,
-                TThis: 'static,
-                $($Args: Copy + 'static + AsCraneliftAbi,)*
-                TClosure: Fn(&TThis, $($Args,)* TRet) -> TRet + Send + Sync + 'static,
-            {}
         }
     };
 }
-impl_func!();
-impl_func!(a: A);
-impl_func!(a: A, b: B);
-impl_func!(a: A, b: B, c: C);
-impl_func!(a: A, b: B, c: C, d: D);
-impl_func!(a: A, b: B, c: C, d: D, e: E);
+impl_hooks!();
+impl_hooks!(a: A);
+impl_hooks!(a: A, b: B);
+impl_hooks!(a: A, b: B, c: C);
+impl_hooks!(a: A, b: B, c: C, d: D);
+impl_hooks!(a: A, b: B, c: C, d: D, e: E);
 
 pub(super) struct TrampolineStorage {
     module: Mutex<JITModule>,
 }
 
 impl TrampolineStorage {
-    fn new() -> std::result::Result<Self, TrampolineError> {
-        let builder = JITBuilder::new(cranelift_module::default_libcall_names())
-            .map_err(|error| TrampolineError::Initialization(error.to_string()))?;
-        Ok(Self {
-            module: Mutex::new(JITModule::new(builder)),
-        })
+    pub(super) fn global() -> Result<&'static Self, TrampolineError> {
+        static STORAGE: OnceLock<Result<TrampolineStorage, String>> = OnceLock::new();
+        STORAGE
+            .get_or_init(|| {
+                let builder = JITBuilder::new(cranelift_module::default_libcall_names())
+                    .map_err(|error| error.to_string())?;
+                Ok(Self {
+                    module: Mutex::new(JITModule::new(builder)),
+                })
+            })
+            .as_ref()
+            .map_err(|message| TrampolineError::Initialization(message.clone()))
     }
 
-    pub(super) fn global() -> std::result::Result<&'static Self, TrampolineError> {
-        // DEFERRED(vmthook): validate Cranelift executable-memory allocation and
-        // MAP_JIT entitlements inside the signed production Ableton host on macOS.
-        static STORAGE: OnceLock<std::result::Result<TrampolineStorage, String>> = OnceLock::new();
-        match STORAGE.get_or_init(|| Self::new().map_err(|error| error.to_string())) {
-            Ok(storage) => Ok(storage),
-            Err(error) => Err(TrampolineError::Initialization(error.clone())),
-        }
-    }
-
+    /// Compiles a function with the hooked method's signature that calls the
+    /// dispatcher with the context prepended to its arguments.
     pub(super) fn make_trampoline(
         &self,
-        dispatch: &dyn DispatchControl,
-    ) -> std::result::Result<*const (), TrampolineError> {
+        dispatch: &Dispatch,
+    ) -> Result<*const (), TrampolineError> {
         let mut module = self.module.lock();
-        let original_sig = dispatch.original_cranelift_sig(&mut module);
-        let thunk_sig = dispatch.thunk_cranelift_sig(&mut module);
-        let pointer_type = module.target_config().pointer_type();
+        let pointer = module.target_config().pointer_type();
+        let original_signature = (dispatch.original_signature)(&module);
+        let mut dispatcher_signature = original_signature.clone();
+        dispatcher_signature
+            .params
+            .insert(0, AbiParam::new(pointer));
+
         let mut ctx = module.make_context();
-        let mut fn_builder_ctx = FunctionBuilderContext::new();
-        ctx.func.signature = original_sig;
-        {
-            let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fn_builder_ctx);
-            let block = builder.create_block();
-            builder.append_block_params_for_function_params(block);
-            builder.switch_to_block(block);
-            builder.seal_block(block);
-            let context = builder
-                .ins()
-                .iconst(pointer_type, dispatch.context_address() as i64);
-            let dispatcher = builder
-                .ins()
-                .iconst(pointer_type, dispatch.dispatcher_address() as i64);
-            let mut call_args = Vec::with_capacity(builder.block_params(block).len() + 1);
-            call_args.push(context);
-            call_args.extend_from_slice(builder.block_params(block));
-            let signature = builder.import_signature(thunk_sig);
-            let call = builder
-                .ins()
-                .call_indirect(signature, dispatcher, &call_args);
-            let results = builder.inst_results(call).to_vec();
-            builder.ins().return_(&results);
-        }
+        ctx.func.signature = original_signature;
+        let mut builder_context = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_context);
+        let block = builder.create_block();
+        builder.append_block_params_for_function_params(block);
+        builder.switch_to_block(block);
+        builder.seal_block(block);
+        let context = builder
+            .ins()
+            .iconst(pointer, dispatch.context_address() as i64);
+        let dispatcher = builder.ins().iconst(pointer, dispatch.dispatcher as i64);
+        let arguments: Vec<Value> = std::iter::once(context)
+            .chain(builder.block_params(block).iter().copied())
+            .collect();
+        let dispatcher_signature = builder.import_signature(dispatcher_signature);
+        let call = builder
+            .ins()
+            .call_indirect(dispatcher_signature, dispatcher, &arguments);
+        let results = builder.inst_results(call).to_vec();
+        builder.ins().return_(&results);
+        builder.finalize();
+
         let function = module
             .declare_anonymous_function(&ctx.func.signature)
-            .map_err(|error| TrampolineError::Compilation(error.to_string()))?;
+            .map_err(TrampolineError::Compilation)?;
         module
             .define_function(function, &mut ctx)
-            .map_err(|error| TrampolineError::Compilation(error.to_string()))?;
-        module.clear_context(&mut ctx);
+            .map_err(TrampolineError::Compilation)?;
         module
             .finalize_definitions()
-            .map_err(|error| TrampolineError::Finalization(error.to_string()))?;
+            .map_err(TrampolineError::Finalization)?;
         Ok(module.get_finalized_function(function).cast())
     }
 }
 
-// DEFERRED(vmthook): support general around-hooks after defining original-call and
-// panic semantics that cannot accidentally invoke the original twice.
-// DEFERRED(vmthook): add allow/blocking reentrancy policies after removing `&TThis`.
-// DEFERRED(vmthook): foreign exceptions and native faults are not contained here.
-// DEFERRED(vmthook): support aggregate, vector, variadic, hidden-sret, unusual
-// calling-convention, and unmodelled `this`-adjustment ABIs only after each has
-// an explicit representation and native conformance tests.
-
+/// Scalar and pointer types a hook can pass through a trampoline.
 pub trait AsCraneliftAbi: sealed::Abi {
-    fn as_cranelift_abi() -> AbiParam;
+    /// This type's Cranelift parameter on a target with `pointer`-typed
+    /// pointers.
+    fn as_cranelift_abi(pointer: Type) -> AbiParam;
 }
 
-fn cranelift_abi<T: AsCraneliftAbi>() -> AbiParam {
-    T::as_cranelift_abi()
-}
-
-fn pointer_type() -> Type {
-    if cfg!(target_pointer_width = "64") {
-        types::I64
-    } else {
-        types::I32
-    }
-}
-
-impl<T> AsCraneliftAbi for *const T {
-    fn as_cranelift_abi() -> AbiParam {
-        AbiParam::new(pointer_type())
-    }
-}
-impl<T> sealed::Abi for *const T {}
-impl<T> AsCraneliftAbi for *mut T {
-    fn as_cranelift_abi() -> AbiParam {
-        AbiParam::new(pointer_type())
-    }
-}
-impl<T> sealed::Abi for *mut T {}
-impl<T> AsCraneliftAbi for &mut T {
-    fn as_cranelift_abi() -> AbiParam {
-        AbiParam::new(pointer_type())
-    }
-}
-impl<T> sealed::Abi for &mut T {}
-impl<T> AsCraneliftAbi for &T {
-    fn as_cranelift_abi() -> AbiParam {
-        AbiParam::new(pointer_type())
-    }
-}
-impl<T> sealed::Abi for &T {}
-
+/// Implements [`AsCraneliftAbi`] for `<generics> type => |pointer| param;`
+/// entries. The generic list is mandatory (`<>` when empty) so it can't be
+/// mistaken for the start of a qualified type.
 macro_rules! cranelift_abi {
-    ($t:ty, $abi:ident) => {
-        impl AsCraneliftAbi for $t {
-            fn as_cranelift_abi() -> AbiParam {
-                AbiParam::new(types::$abi)
+    ($(<$($generic:ident)?> $t:ty => |$pointer:ident| $abi:expr;)*) => {$(
+        impl<$($generic)?> sealed::Abi for $t {}
+        impl<$($generic)?> AsCraneliftAbi for $t {
+            fn as_cranelift_abi($pointer: Type) -> AbiParam {
+                $abi
             }
         }
-        impl sealed::Abi for $t {}
-    };
+    )*};
 }
 
-cranelift_abi!(f32, F32);
-cranelift_abi!(f64, F64);
-#[cfg(target_pointer_width = "64")]
-cranelift_abi!(usize, I64);
-#[cfg(target_pointer_width = "64")]
-cranelift_abi!(isize, I64);
-#[cfg(target_pointer_width = "32")]
-cranelift_abi!(usize, I32);
-#[cfg(target_pointer_width = "32")]
-cranelift_abi!(isize, I32);
-cranelift_abi!(u32, I32);
-cranelift_abi!(i32, I32);
-macro_rules! narrow_cranelift_abi {
-    ($t:ty, $abi:ident, $extension:ident) => {
-        impl AsCraneliftAbi for $t {
-            fn as_cranelift_abi() -> AbiParam {
-                AbiParam::new(types::$abi).$extension()
-            }
-        }
-        impl sealed::Abi for $t {}
-    };
+cranelift_abi! {
+    <T> *const T => |pointer| AbiParam::new(pointer);
+    <T> *mut T => |pointer| AbiParam::new(pointer);
+    <T> &T => |pointer| AbiParam::new(pointer);
+    <T> &mut T => |pointer| AbiParam::new(pointer);
+    <> usize => |pointer| AbiParam::new(pointer);
+    <> isize => |pointer| AbiParam::new(pointer);
+    <> f32 => |_pointer| AbiParam::new(types::F32);
+    <> f64 => |_pointer| AbiParam::new(types::F64);
+    <> u32 => |_pointer| AbiParam::new(types::I32);
+    <> i32 => |_pointer| AbiParam::new(types::I32);
+    <> u16 => |_pointer| AbiParam::new(types::I16).uext();
+    <> i16 => |_pointer| AbiParam::new(types::I16).sext();
+    <> u8 => |_pointer| AbiParam::new(types::I8).uext();
+    <> i8 => |_pointer| AbiParam::new(types::I8).sext();
 }
-
-narrow_cranelift_abi!(u16, I16, uext);
-narrow_cranelift_abi!(i16, I16, sext);
-narrow_cranelift_abi!(u8, I8, uext);
-narrow_cranelift_abi!(i8, I8, sext);
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
-    use std::ptr;
     use std::sync::{
-        atomic::{AtomicU32, AtomicUsize, Ordering},
+        atomic::{AtomicU32, AtomicUsize},
         Arc, Barrier,
     };
 
@@ -524,31 +427,25 @@ mod tests {
         static ALLOCATION_COUNT: Cell<usize> = const { Cell::new(0) };
     }
 
+    fn record_allocation() {
+        if TRACK_ALLOCATIONS.get() {
+            ALLOCATION_COUNT.set(ALLOCATION_COUNT.get() + 1);
+        }
+    }
+
     unsafe impl GlobalAlloc for ThreadTrackingAllocator {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-            TRACK_ALLOCATIONS.with(|tracking| {
-                if tracking.get() {
-                    ALLOCATION_COUNT.with(|count| count.set(count.get() + 1));
-                }
-            });
+            record_allocation();
             unsafe { System.alloc(layout) }
         }
 
         unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-            TRACK_ALLOCATIONS.with(|tracking| {
-                if tracking.get() {
-                    ALLOCATION_COUNT.with(|count| count.set(count.get() + 1));
-                }
-            });
+            record_allocation();
             unsafe { System.alloc_zeroed(layout) }
         }
 
         unsafe fn realloc(&self, pointer: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-            TRACK_ALLOCATIONS.with(|tracking| {
-                if tracking.get() {
-                    ALLOCATION_COUNT.with(|count| count.set(count.get() + 1));
-                }
-            });
+            record_allocation();
             unsafe { System.realloc(pointer, layout, size) }
         }
 
@@ -561,16 +458,22 @@ mod tests {
     static TEST_ALLOCATOR: ThreadTrackingAllocator = ThreadTrackingAllocator;
 
     fn allocations_during<T>(operation: impl FnOnce() -> T) -> (T, usize) {
-        ALLOCATION_COUNT.with(|count| count.set(0));
-        TRACK_ALLOCATIONS.with(|tracking| tracking.set(true));
+        ALLOCATION_COUNT.set(0);
+        TRACK_ALLOCATIONS.set(true);
         let result = operation();
-        TRACK_ALLOCATIONS.with(|tracking| tracking.set(false));
-        let allocations = ALLOCATION_COUNT.with(Cell::get);
-        (result, allocations)
+        TRACK_ALLOCATIONS.set(false);
+        (result, ALLOCATION_COUNT.get())
     }
 
+    #[derive(Default)]
     struct Target {
         original_calls: AtomicU32,
+    }
+
+    impl Target {
+        fn original_calls(&self) -> u32 {
+            self.original_calls.load(Ordering::Relaxed)
+        }
     }
 
     unsafe extern "C" fn original(this: *mut Target, argument: u32) -> u32 {
@@ -580,119 +483,128 @@ mod tests {
         argument + 1
     }
 
-    type TestDispatcher = unsafe extern "C" fn(*const (), *mut Target, u32) -> u32;
+    type Hooked = unsafe extern "C" fn(*mut Target, u32) -> u32;
 
-    unsafe fn make_dispatch<F>(handler: F) -> Box<dyn DispatchControl>
-    where
-        F: ThunkablePreHook<u32, Target, (u32,)>,
-    {
-        unsafe { handler.into_dispatch(original as *const ()) }
+    fn pre_dispatch(handler: impl Fn(&Target, u32) + Send + Sync + 'static) -> Dispatch {
+        unsafe {
+            <_ as ThunkablePreHook<u32, Target, (u32,)>>::into_dispatch(
+                handler,
+                original as *const (),
+            )
+        }
     }
 
-    unsafe fn make_post_dispatch<F>(handler: F) -> Box<dyn DispatchControl>
-    where
-        F: ThunkablePostHook<u32, Target, (u32,)>,
-    {
-        unsafe { handler.into_dispatch(original as *const ()) }
+    fn post_dispatch(
+        handler: impl Fn(&Target, u32, u32) -> u32 + Send + Sync + 'static,
+    ) -> Dispatch {
+        unsafe {
+            <_ as ThunkablePostHook<u32, Target, (u32,)>>::into_dispatch(
+                handler,
+                original as *const (),
+            )
+        }
     }
 
-    unsafe fn direct_dispatch(
-        dispatch: &dyn DispatchControl,
-        target: *mut Target,
-        argument: u32,
-    ) -> u32 {
-        let dispatcher: TestDispatcher =
-            unsafe { std::mem::transmute(dispatch.dispatcher_address()) };
-        unsafe { dispatcher(dispatch.context_address(), target, argument) }
+    /// JIT-compiles a trampoline for `dispatch`, typed as the hooked method `F`.
+    unsafe fn compile<F: Copy>(dispatch: &Dispatch) -> F {
+        let trampoline = TrampolineStorage::global()
+            .unwrap()
+            .make_trampoline(dispatch)
+            .unwrap();
+        unsafe { std::mem::transmute_copy(&trampoline) }
+    }
+
+    fn call(hooked: Hooked, target: &Target, argument: u32) -> u32 {
+        unsafe { hooked(ptr::from_ref(target).cast_mut(), argument) }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Pre,
+        Post,
+    }
+
+    impl Kind {
+        const ALL: [Self; 2] = [Self::Pre, Self::Post];
+
+        /// Hooks `original` with `body`; the post-hook adds 100 to its result.
+        fn hook(self, body: impl Fn(&Target) + Send + Sync + 'static) -> Dispatch {
+            match self {
+                Self::Pre => pre_dispatch(move |this, _| body(this)),
+                Self::Post => post_dispatch(move |this, _, result| {
+                    body(this);
+                    result + 100
+                }),
+            }
+        }
+
+        /// What a handler that runs to completion adds to the original result.
+        fn bonus(self) -> u32 {
+            match self {
+                Self::Pre => 0,
+                Self::Post => 100,
+            }
+        }
     }
 
     #[test]
-    fn direct_dispatch_calls_handler_then_original() {
-        let handler_calls = Arc::new(AtomicU32::new(0));
-        let observed = Arc::clone(&handler_calls);
-        let dispatch = unsafe {
-            make_dispatch(move |_this: &Target, argument: u32| {
+    fn pre_hook_runs_handler_then_original() {
+        let observed = Arc::new(AtomicU32::new(0));
+        let dispatch = pre_dispatch({
+            let observed = Arc::clone(&observed);
+            move |this, argument| {
+                assert_eq!(this.original_calls(), 0);
                 observed.store(argument, Ordering::Relaxed);
-            })
-        };
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
+            }
+        });
+        let hooked: Hooked = unsafe { compile(&dispatch) };
+        let target = Target::default();
 
-        let result = unsafe { direct_dispatch(&*dispatch, &mut target, 41) };
-
-        assert_eq!(result, 42);
-        assert_eq!(handler_calls.load(Ordering::Relaxed), 41);
-        assert_eq!(target.original_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(call(hooked, &target, 41), 42);
+        assert_eq!(observed.load(Ordering::Relaxed), 41);
+        assert_eq!(target.original_calls(), 1);
     }
 
     #[test]
-    fn post_dispatch_calls_original_then_transforms_result() {
+    fn post_hook_runs_original_then_transforms_result() {
         let handler_calls = Arc::new(AtomicU32::new(0));
-        let observed_calls = Arc::clone(&handler_calls);
-        let dispatch = unsafe {
-            make_post_dispatch(move |this: &Target, argument: u32, original_result: u32| {
-                assert_eq!(this.original_calls.load(Ordering::Relaxed), 1);
+        let dispatch = post_dispatch({
+            let handler_calls = Arc::clone(&handler_calls);
+            move |this, argument, original_result| {
+                assert_eq!(this.original_calls(), 1);
                 assert_eq!(argument, 41);
                 assert_eq!(original_result, 42);
-                observed_calls.fetch_add(1, Ordering::Relaxed);
+                handler_calls.fetch_add(1, Ordering::Relaxed);
                 original_result + 100
-            })
-        };
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
+            }
+        });
+        let hooked: Hooked = unsafe { compile(&dispatch) };
+        let target = Target::default();
 
-        assert_eq!(unsafe { direct_dispatch(&*dispatch, &mut target, 41) }, 142);
-        assert_eq!(target.original_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(call(hooked, &target, 41), 142);
+        assert_eq!(target.original_calls(), 1);
         assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
     }
 
     #[test]
-    fn post_panic_returns_original_and_disables_handler() {
-        let handler_calls = Arc::new(AtomicU32::new(0));
-        let observed_calls = Arc::clone(&handler_calls);
-        let dispatch = unsafe {
-            make_post_dispatch(
-                move |_this: &Target, _argument: u32, _original_result: u32| {
-                    observed_calls.fetch_add(1, Ordering::Relaxed);
-                    panic!("expected post-hook panic");
-                },
-            )
-        };
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
+    fn handler_panic_disables_it_and_calls_original_once() {
+        for kind in Kind::ALL {
+            let handler_calls = Arc::new(AtomicU32::new(0));
+            let dispatch = kind.hook({
+                let handler_calls = Arc::clone(&handler_calls);
+                move |_| {
+                    handler_calls.fetch_add(1, Ordering::Relaxed);
+                    panic!("expected {kind:?} hook panic");
+                }
+            });
+            let hooked: Hooked = unsafe { compile(&dispatch) };
+            let target = Target::default();
 
-        assert_eq!(unsafe { direct_dispatch(&*dispatch, &mut target, 1) }, 2);
-        assert_eq!(unsafe { direct_dispatch(&*dispatch, &mut target, 2) }, 3);
-
-        assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(target.original_calls.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn panic_disables_handler_and_calls_original_once() {
-        let handler_calls = Arc::new(AtomicU32::new(0));
-        let observed = Arc::clone(&handler_calls);
-        let dispatch = unsafe {
-            make_dispatch(move |_this: &Target, _argument: u32| {
-                observed.fetch_add(1, Ordering::Relaxed);
-                panic!("expected test panic");
-            })
-        };
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
-
-        assert_eq!(unsafe { direct_dispatch(&*dispatch, &mut target, 1) }, 2);
-        assert_eq!(unsafe { direct_dispatch(&*dispatch, &mut target, 2) }, 3);
-
-        assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(target.original_calls.load(Ordering::Relaxed), 2);
-
-        assert_eq!(unsafe { direct_dispatch(&*dispatch, &mut target, 3) }, 4);
-        assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(call(hooked, &target, 1), 2, "{kind:?}");
+            assert_eq!(call(hooked, &target, 2), 3, "{kind:?}");
+            assert_eq!(handler_calls.load(Ordering::Relaxed), 1, "{kind:?}");
+            assert_eq!(target.original_calls(), 2, "{kind:?}");
+        }
     }
 
     #[test]
@@ -704,256 +616,106 @@ mod tests {
             }
         }
 
-        let dispatch = unsafe {
-            make_dispatch(|_this: &Target, _argument: u32| std::panic::panic_any(PanicsOnDrop))
-        };
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
+        let dispatch = pre_dispatch(|_, _| std::panic::panic_any(PanicsOnDrop));
+        let hooked: Hooked = unsafe { compile(&dispatch) };
+        let target = Target::default();
 
-        assert_eq!(unsafe { direct_dispatch(&*dispatch, &mut target, 7) }, 8);
-        assert_eq!(target.original_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(call(hooked, &target, 7), 8);
+        assert_eq!(target.original_calls(), 1);
     }
 
     #[test]
     fn concurrent_entry_bypasses_without_waiting() {
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let handler_calls = Arc::new(AtomicU32::new(0));
-        let handler_entered = Arc::clone(&entered);
-        let handler_release = Arc::clone(&release);
-        let observed = Arc::clone(&handler_calls);
-        let dispatch = unsafe {
-            make_dispatch(move |_this: &Target, _argument: u32| {
-                observed.fetch_add(1, Ordering::Relaxed);
-                handler_entered.wait();
-                handler_release.wait();
-            })
-        };
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
-        let context_address = dispatch.context_address() as usize;
-        let dispatcher_address = dispatch.dispatcher_address() as usize;
-        let target_address = (&mut target as *mut Target) as usize;
-
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let dispatcher: TestDispatcher = unsafe { std::mem::transmute(dispatcher_address) };
-                unsafe {
-                    dispatcher(
-                        context_address as *const (),
-                        target_address as *mut Target,
-                        10,
-                    )
-                };
+        for kind in Kind::ALL {
+            let entered = Arc::new(Barrier::new(2));
+            let release = Arc::new(Barrier::new(2));
+            let handler_calls = Arc::new(AtomicU32::new(0));
+            let dispatch = kind.hook({
+                let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+                let handler_calls = Arc::clone(&handler_calls);
+                move |_| {
+                    handler_calls.fetch_add(1, Ordering::Relaxed);
+                    entered.wait();
+                    release.wait();
+                }
             });
-            entered.wait();
-            assert_eq!(
-                unsafe { direct_dispatch(&*dispatch, target_address as *mut Target, 20) },
-                21
-            );
-            release.wait();
-        });
+            let hooked: Hooked = unsafe { compile(&dispatch) };
+            let target = Target::default();
 
-        assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(target.original_calls.load(Ordering::Relaxed), 2);
-    }
-
-    #[test]
-    fn concurrent_post_entry_bypasses_without_transforming() {
-        let entered = Arc::new(Barrier::new(2));
-        let release = Arc::new(Barrier::new(2));
-        let handler_calls = Arc::new(AtomicU32::new(0));
-        let handler_entered = Arc::clone(&entered);
-        let handler_release = Arc::clone(&release);
-        let observed_calls = Arc::clone(&handler_calls);
-        let dispatch = unsafe {
-            make_post_dispatch(
-                move |_this: &Target, _argument: u32, original_result: u32| {
-                    observed_calls.fetch_add(1, Ordering::Relaxed);
-                    handler_entered.wait();
-                    handler_release.wait();
-                    original_result + 100
-                },
-            )
-        };
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
-        let context_address = dispatch.context_address() as usize;
-        let dispatcher_address = dispatch.dispatcher_address() as usize;
-        let target_address = (&mut target as *mut Target) as usize;
-
-        std::thread::scope(|scope| {
-            scope.spawn(move || {
-                let dispatcher: TestDispatcher = unsafe { std::mem::transmute(dispatcher_address) };
-                assert_eq!(
-                    unsafe {
-                        dispatcher(
-                            context_address as *const (),
-                            target_address as *mut Target,
-                            10,
-                        )
-                    },
-                    111
-                );
+            std::thread::scope(|scope| {
+                let first = scope.spawn(|| call(hooked, &target, 10));
+                entered.wait();
+                assert_eq!(call(hooked, &target, 20), 21, "{kind:?}");
+                release.wait();
+                assert_eq!(first.join().unwrap(), 11 + kind.bonus(), "{kind:?}");
             });
-            entered.wait();
-            assert_eq!(
-                unsafe { direct_dispatch(&*dispatch, target_address as *mut Target, 20) },
-                21
-            );
-            release.wait();
-        });
 
-        assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(target.original_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(handler_calls.load(Ordering::Relaxed), 1, "{kind:?}");
+            assert_eq!(target.original_calls(), 2, "{kind:?}");
+        }
     }
 
     #[test]
     fn nested_entry_bypasses_handler_and_calls_original() {
-        let context_address = Arc::new(AtomicUsize::new(0));
-        let dispatcher_address = Arc::new(AtomicUsize::new(0));
-        let handler_calls = Arc::new(AtomicU32::new(0));
-        let nested_result = Arc::new(AtomicU32::new(0));
-        let captured_context = Arc::clone(&context_address);
-        let captured_dispatcher = Arc::clone(&dispatcher_address);
-        let observed_calls = Arc::clone(&handler_calls);
-        let observed_result = Arc::clone(&nested_result);
-        let handler = move |this: &Target, _argument: u32| {
-            observed_calls.fetch_add(1, Ordering::Relaxed);
-            let dispatcher: TestDispatcher =
-                unsafe { std::mem::transmute(captured_dispatcher.load(Ordering::Relaxed)) };
-            let result = unsafe {
-                dispatcher(
-                    captured_context.load(Ordering::Relaxed) as *const (),
-                    this as *const Target as *mut Target,
-                    40,
-                )
-            };
-            observed_result.store(result, Ordering::Relaxed);
-        };
-        let dispatch = unsafe { make_dispatch(handler) };
-        context_address.store(dispatch.context_address() as usize, Ordering::Relaxed);
-        dispatcher_address.store(dispatch.dispatcher_address() as usize, Ordering::Relaxed);
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
+        for kind in Kind::ALL {
+            let reentry = Arc::new(OnceLock::<Hooked>::new());
+            let handler_calls = Arc::new(AtomicU32::new(0));
+            let nested_result = Arc::new(AtomicU32::new(0));
+            let dispatch = kind.hook({
+                let reentry = Arc::clone(&reentry);
+                let handler_calls = Arc::clone(&handler_calls);
+                let nested_result = Arc::clone(&nested_result);
+                move |this| {
+                    handler_calls.fetch_add(1, Ordering::Relaxed);
+                    let result = call(*reentry.get().unwrap(), this, 40);
+                    nested_result.store(result, Ordering::Relaxed);
+                }
+            });
+            let hooked: Hooked = unsafe { compile(&dispatch) };
+            reentry.set(hooked).unwrap();
+            let target = Target::default();
 
-        assert_eq!(unsafe { direct_dispatch(&*dispatch, &mut target, 1) }, 2);
-        assert_eq!(nested_result.load(Ordering::Relaxed), 41);
-        assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(target.original_calls.load(Ordering::Relaxed), 2);
+            assert_eq!(call(hooked, &target, 1), 2 + kind.bonus(), "{kind:?}");
+            assert_eq!(nested_result.load(Ordering::Relaxed), 41, "{kind:?}");
+            assert_eq!(handler_calls.load(Ordering::Relaxed), 1, "{kind:?}");
+            assert_eq!(target.original_calls(), 2, "{kind:?}");
+        }
     }
 
     #[test]
-    fn nested_post_entry_bypasses_transform() {
-        let context_address = Arc::new(AtomicUsize::new(0));
-        let dispatcher_address = Arc::new(AtomicUsize::new(0));
-        let handler_calls = Arc::new(AtomicU32::new(0));
-        let nested_result = Arc::new(AtomicU32::new(0));
-        let captured_context = Arc::clone(&context_address);
-        let captured_dispatcher = Arc::clone(&dispatcher_address);
-        let observed_calls = Arc::clone(&handler_calls);
-        let observed_result = Arc::clone(&nested_result);
-        let handler = move |this: &Target, _argument: u32, original_result: u32| {
-            observed_calls.fetch_add(1, Ordering::Relaxed);
-            let dispatcher: TestDispatcher =
-                unsafe { std::mem::transmute(captured_dispatcher.load(Ordering::Relaxed)) };
-            let result = unsafe {
-                dispatcher(
-                    captured_context.load(Ordering::Relaxed) as *const (),
-                    this as *const Target as *mut Target,
-                    40,
-                )
-            };
-            observed_result.store(result, Ordering::Relaxed);
-            original_result + 100
-        };
-        let dispatch = unsafe { make_post_dispatch(handler) };
-        context_address.store(dispatch.context_address() as usize, Ordering::Relaxed);
-        dispatcher_address.store(dispatch.dispatcher_address() as usize, Ordering::Relaxed);
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
+    fn warmed_trampoline_dispatch_makes_no_allocations() {
+        for kind in Kind::ALL {
+            let dispatch = kind.hook(|_| {});
+            let hooked: Hooked = unsafe { compile(&dispatch) };
+            let target = Target::default();
+            assert_eq!(call(hooked, &target, 0), 1 + kind.bonus(), "{kind:?}");
 
-        assert_eq!(unsafe { direct_dispatch(&*dispatch, &mut target, 1) }, 102);
-        assert_eq!(nested_result.load(Ordering::Relaxed), 41);
-        assert_eq!(handler_calls.load(Ordering::Relaxed), 1);
-        assert_eq!(target.original_calls.load(Ordering::Relaxed), 2);
-    }
+            let (result, allocations) = allocations_during(|| call(hooked, &target, 41));
 
-    #[test]
-    fn warmed_trampoline_dispatch_makes_no_framework_allocations() {
-        let dispatch = unsafe { make_dispatch(|_: &Target, _: u32| {}) };
-        let trampoline = TrampolineStorage::global()
-            .unwrap()
-            .make_trampoline(&*dispatch)
-            .unwrap();
-        let function: unsafe extern "C" fn(*mut Target, u32) -> u32 =
-            unsafe { std::mem::transmute(trampoline) };
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
-        assert_eq!(unsafe { function(&mut target, 0) }, 1);
-
-        let (result, allocations) = allocations_during(|| unsafe { function(&mut target, 41) });
-
-        assert_eq!(result, 42);
-        assert_eq!(allocations, 0);
-    }
-
-    #[test]
-    fn post_trampoline_transforms_without_framework_allocations() {
-        let dispatch = unsafe {
-            make_post_dispatch(|_: &Target, _: u32, original_result: u32| original_result + 10)
-        };
-        let trampoline = TrampolineStorage::global()
-            .unwrap()
-            .make_trampoline(&*dispatch)
-            .unwrap();
-        let function: unsafe extern "C" fn(*mut Target, u32) -> u32 =
-            unsafe { std::mem::transmute(trampoline) };
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
-        assert_eq!(unsafe { function(&mut target, 0) }, 11);
-
-        let (result, allocations) = allocations_during(|| unsafe { function(&mut target, 41) });
-
-        assert_eq!(result, 52);
-        assert_eq!(allocations, 0);
-    }
-
-    fn counting_handler(counter: Arc<AtomicU32>) -> impl Fn(&Target, u32) {
-        move |_this, argument| {
-            counter.store(argument, Ordering::Relaxed);
+            assert_eq!(result, 42 + kind.bonus(), "{kind:?}");
+            assert_eq!(allocations, 0, "{kind:?}");
         }
     }
 
     #[test]
     fn jit_trampolines_bake_distinct_contexts() {
+        let counting = |counter: &Arc<AtomicU32>| {
+            let counter = Arc::clone(counter);
+            pre_dispatch(move |_, argument| counter.store(argument, Ordering::Relaxed))
+        };
         let first_calls = Arc::new(AtomicU32::new(0));
         let second_calls = Arc::new(AtomicU32::new(0));
-        let first = unsafe { make_dispatch(counting_handler(Arc::clone(&first_calls))) };
-        let second = unsafe { make_dispatch(counting_handler(Arc::clone(&second_calls))) };
-        let storage = TrampolineStorage::global().unwrap();
-        let first_trampoline = storage.make_trampoline(&*first).unwrap();
-        let second_trampoline = storage.make_trampoline(&*second).unwrap();
-        let first_function: unsafe extern "C" fn(*mut Target, u32) -> u32 =
-            unsafe { std::mem::transmute(first_trampoline) };
-        let second_function: unsafe extern "C" fn(*mut Target, u32) -> u32 =
-            unsafe { std::mem::transmute(second_trampoline) };
-        let mut target = Target {
-            original_calls: AtomicU32::new(0),
-        };
+        let first = counting(&first_calls);
+        let second = counting(&second_calls);
+        let first_hooked: Hooked = unsafe { compile(&first) };
+        let second_hooked: Hooked = unsafe { compile(&second) };
+        let target = Target::default();
 
-        assert_eq!(unsafe { first_function(&mut target, 30) }, 31);
-        assert_eq!(unsafe { second_function(&mut target, 40) }, 41);
+        assert_eq!(call(first_hooked, &target, 30), 31);
+        assert_eq!(call(second_hooked, &target, 40), 41);
         assert_eq!(first_calls.load(Ordering::Relaxed), 30);
         assert_eq!(second_calls.load(Ordering::Relaxed), 40);
-        assert_eq!(target.original_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(target.original_calls(), 2);
     }
 
     #[test]
@@ -962,22 +724,16 @@ mod tests {
         unsafe extern "C" fn narrow_original(_: *mut NarrowTarget, value: i8) -> i8 {
             value.wrapping_sub(1)
         }
-        let handler = |_: &NarrowTarget, _: i8| {};
-        let context: Box<dyn DispatchControl> = unsafe {
+        let dispatch = unsafe {
             <_ as ThunkablePreHook<i8, NarrowTarget, (i8,)>>::into_dispatch(
-                handler,
+                |_: &NarrowTarget, _: i8| {},
                 narrow_original as *const (),
             )
         };
-        let trampoline = TrampolineStorage::global()
-            .unwrap()
-            .make_trampoline(&*context)
-            .unwrap();
-        let function: unsafe extern "C" fn(*mut NarrowTarget, i8) -> i8 =
-            unsafe { std::mem::transmute(trampoline) };
-        let mut target = NarrowTarget;
+        let hooked: unsafe extern "C" fn(*mut NarrowTarget, i8) -> i8 =
+            unsafe { compile(&dispatch) };
 
-        assert_eq!(unsafe { function(&mut target, -100) }, -101);
+        assert_eq!(unsafe { hooked(&mut NarrowTarget, -100) }, -101);
     }
 
     #[test]
@@ -989,21 +745,15 @@ mod tests {
                 unsafe extern "C" fn original(_: *mut AbiTarget, value: $type) -> $type {
                     value
                 }
-                let handler = |_: &AbiTarget, _: $type| {};
-                let context: Box<dyn DispatchControl> = unsafe {
+                let dispatch = unsafe {
                     <_ as ThunkablePreHook<$type, AbiTarget, ($type,)>>::into_dispatch(
-                        handler,
+                        |_: &AbiTarget, _: $type| {},
                         original as *const (),
                     )
                 };
-                let trampoline = TrampolineStorage::global()
-                    .unwrap()
-                    .make_trampoline(&*context)
-                    .unwrap();
-                let function: unsafe extern "C" fn(*mut AbiTarget, $type) -> $type =
-                    unsafe { std::mem::transmute(trampoline) };
-                let mut target = AbiTarget;
-                assert_eq!(unsafe { function(&mut target, $value) }, $value);
+                let hooked: unsafe extern "C" fn(*mut AbiTarget, $type) -> $type =
+                    unsafe { compile(&dispatch) };
+                assert_eq!(unsafe { hooked(&mut AbiTarget, $value) }, $value);
             }};
         }
 
@@ -1023,6 +773,7 @@ mod tests {
 
     #[test]
     fn jit_round_trips_zero_and_five_argument_arities() {
+        #[derive(Default)]
         struct AbiTarget {
             observed: AtomicUsize,
         }
@@ -1030,24 +781,23 @@ mod tests {
         unsafe extern "C" fn zero_original(_: *mut AbiTarget) -> isize {
             -77
         }
-        let zero_handler = |_: &AbiTarget| {};
-        let zero_context: Box<dyn DispatchControl> = unsafe {
+        let zero = unsafe {
             <_ as ThunkablePreHook<isize, AbiTarget, ()>>::into_dispatch(
-                zero_handler,
+                |_: &AbiTarget| {},
                 zero_original as *const (),
             )
         };
-        let zero_trampoline = TrampolineStorage::global()
-            .unwrap()
-            .make_trampoline(&*zero_context)
-            .unwrap();
-        let zero_function: unsafe extern "C" fn(*mut AbiTarget) -> isize =
-            unsafe { std::mem::transmute(zero_trampoline) };
-        let mut target = AbiTarget {
-            observed: AtomicUsize::new(0),
-        };
-        assert_eq!(unsafe { zero_function(&mut target) }, -77);
+        let zero_hooked: unsafe extern "C" fn(*mut AbiTarget) -> isize = unsafe { compile(&zero) };
+        let mut target = AbiTarget::default();
+        assert_eq!(unsafe { zero_hooked(&mut target) }, -77);
 
+        fn sum(small: u8, signed: i16, wide: usize, float: f32, pointer: *const u8) -> usize {
+            small as usize
+                + signed.unsigned_abs() as usize
+                + wide
+                + float as usize
+                + pointer as usize
+        }
         unsafe extern "C" fn mixed_original(
             _: *mut AbiTarget,
             small: u8,
@@ -1056,49 +806,24 @@ mod tests {
             float: f32,
             pointer: *const u8,
         ) -> usize {
-            small as usize
-                + signed.unsigned_abs() as usize
-                + wide
-                + float as usize
-                + pointer as usize
+            sum(small, signed, wide, float, pointer)
         }
-        let mixed_handler = |this: &AbiTarget,
-                             small: u8,
-                             signed: i16,
-                             wide: usize,
-                             float: f32,
-                             pointer: *const u8| {
-            this.observed.store(
-                small as usize
-                    + signed.unsigned_abs() as usize
-                    + wide
-                    + float as usize
-                    + pointer as usize,
-                Ordering::Relaxed,
-            );
-        };
-        let mixed_context: Box<dyn DispatchControl> = unsafe {
-            <_ as ThunkablePreHook<
-                usize,
-                AbiTarget,
-                (u8, i16, usize, f32, *const u8),
-            >>::into_dispatch(
-                mixed_handler,
+        let mixed = unsafe {
+            <_ as ThunkablePreHook<usize, AbiTarget, (u8, i16, usize, f32, *const u8)>>::into_dispatch(
+                |this: &AbiTarget, small: u8, signed: i16, wide: usize, float: f32, pointer: *const u8| {
+                    this.observed
+                        .store(sum(small, signed, wide, float, pointer), Ordering::Relaxed);
+                },
                 mixed_original as *const (),
             )
         };
-        let mixed_trampoline = TrampolineStorage::global()
-            .unwrap()
-            .make_trampoline(&*mixed_context)
-            .unwrap();
-        type MixedFunction =
-            unsafe extern "C" fn(*mut AbiTarget, u8, i16, usize, f32, *const u8) -> usize;
-        let mixed_function: MixedFunction = unsafe { std::mem::transmute(mixed_trampoline) };
+        type Mixed = unsafe extern "C" fn(*mut AbiTarget, u8, i16, usize, f32, *const u8) -> usize;
+        let mixed_hooked: Mixed = unsafe { compile(&mixed) };
         let pointer = ptr::without_provenance(0x9000);
         let expected = 7 + 13 + 29 + 3 + pointer as usize;
 
         assert_eq!(
-            unsafe { mixed_function(&mut target, 7, -13, 29, 3.5, pointer) },
+            unsafe { mixed_hooked(&mut target, 7, -13, 29, 3.5, pointer) },
             expected
         );
         assert_eq!(target.observed.load(Ordering::Relaxed), expected);

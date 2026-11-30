@@ -18,9 +18,7 @@ use crate::{
 };
 use parking_lot::Mutex;
 use thiserror::Error;
-use thunk::{
-    DispatchControl, ThunkablePostHook, ThunkablePreHook, TrampolineError, TrampolineStorage,
-};
+use thunk::{Dispatch, ThunkablePostHook, ThunkablePreHook, TrampolineError, TrampolineStorage};
 
 const WORD: usize = size_of::<*const ()>();
 
@@ -34,12 +32,8 @@ pub enum HookError {
     VptrConflict { expected: usize, actual: usize },
     #[error("vtable hooking is unsupported on this target")]
     UnsupportedTarget,
-    #[error("failed to initialize trampoline JIT: {0}")]
-    JitInitialization(String),
-    #[error("failed to compile trampoline: {0}")]
-    JitCompilation(String),
-    #[error("failed to finalize trampoline: {0}")]
-    JitFinalization(String),
+    #[error("failed to generate a hook trampoline")]
+    Trampoline(#[from] TrampolineError),
     #[error("object vptr at {address} failed validation")]
     Memory {
         address: Address,
@@ -58,14 +52,6 @@ pub enum HookError {
 }
 
 pub type HookResult<T> = std::result::Result<T, HookError>;
-
-fn map_trampoline_error(error: TrampolineError) -> HookError {
-    match error {
-        TrampolineError::Initialization(message) => HookError::JitInitialization(message),
-        TrampolineError::Compilation(message) => HookError::JitCompilation(message),
-        TrampolineError::Finalization(message) => HookError::JitFinalization(message),
-    }
-}
 
 fn current_abi() -> HookResult<CxxAbi> {
     CxxAbi::native().ok_or(HookError::UnsupportedTarget)
@@ -142,12 +128,13 @@ struct InstanceState {
     instance: *mut (),
     discovered: DiscoveredVTable,
     generations: Vec<ClonedVtable>,
-    slots: HashMap<VTableSlot, Box<dyn DispatchControl>>,
+    slots: HashMap<VTableSlot, Dispatch>,
 }
 
-// SAFETY: raw addresses in `InstanceState` refer to process-lifetime hook state
-// under the public installation contract. All mutation and foreign vptr access
-// is serialized through the registry mutex.
+// SAFETY: raw addresses in `InstanceState`, including each dispatcher's code
+// address, refer to process-lifetime hook state under the public installation
+// contract. All mutation and foreign vptr access is serialized through the
+// registry mutex.
 unsafe impl Send for InstanceState {}
 
 impl InstanceState {
@@ -177,7 +164,7 @@ impl InstanceState {
     unsafe fn install(
         &mut self,
         slot: VTableSlot,
-        make_dispatch: impl FnOnce(*const ()) -> Box<dyn DispatchControl>,
+        make_dispatch: impl FnOnce(*const ()) -> Dispatch,
     ) -> HookResult<()> {
         if self.slots.contains_key(&slot) {
             return Err(HookError::DuplicateHook {
@@ -213,11 +200,8 @@ impl InstanceState {
                 source,
             })?;
 
-        let context = make_dispatch(original.address().get() as *const ());
-        let trampoline = TrampolineStorage::global()
-            .map_err(map_trampoline_error)?
-            .make_trampoline(&*context)
-            .map_err(map_trampoline_error)?;
+        let dispatch = make_dispatch(original.address().get() as *const ());
+        let trampoline = TrampolineStorage::global()?.make_trampoline(&dispatch)?;
         let mut generation = self
             .generations
             .last()
@@ -230,7 +214,7 @@ impl InstanceState {
         self.slots.reserve(1);
         self.compare_exchange_vptr(expected, generation.address_point())?;
         self.generations.push(generation);
-        self.slots.insert(slot, context);
+        self.slots.insert(slot, dispatch);
         Ok(())
     }
 
@@ -271,7 +255,7 @@ unsafe fn install<T: 'static>(
     instance: *mut T,
     slot: VTableSlot,
     code_section: AddressRange,
-    make_dispatch: impl FnOnce(*const ()) -> Box<dyn DispatchControl>,
+    make_dispatch: impl FnOnce(*const ()) -> Dispatch,
 ) -> HookResult<()> {
     let key = instance as usize;
     let mut instances = INSTANCES.lock();
