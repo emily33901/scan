@@ -1,6 +1,5 @@
 //! Observational loaded-module discovery and bounded image parsing.
 //!
-//! [`Module`] is the only type in this module that changes loader ownership.
 //! A [`LoadedModule`] is copied metadata and does not keep an image loaded.
 
 use std::ffi::OsStr;
@@ -14,45 +13,6 @@ use crate::memory::{
 };
 
 pub use crate::memory::ModuleId;
-
-/// An explicitly loaded image. This owns exactly one loader reference.
-pub struct Module {
-    library: libloading::Library,
-    path: PathBuf,
-}
-
-impl Module {
-    /// Loads an image and acquires one loader reference.
-    pub fn load(path: impl AsRef<OsStr>) -> Result<Self, ModuleError> {
-        let path = PathBuf::from(path.as_ref());
-        let library =
-            // SAFETY: loading a library can run arbitrary initializers. That is the
-            // explicit purpose of this owning, side-effecting API.
-            unsafe { libloading::Library::new(&path) }.map_err(|source| ModuleError::Load {
-                path: path.clone(),
-                source,
-            })?;
-        Ok(Self { library, path })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Looks up a symbol tied to this owner's lifetime.
-    ///
-    /// # Safety
-    ///
-    /// The caller must supply the symbol's exact type and obey its ABI and
-    /// invocation contract.
-    pub unsafe fn symbol<T>(&self, name: &[u8]) -> Result<libloading::Symbol<'_, T>, ModuleError> {
-        // SAFETY: the type/ABI contract is delegated to this method's caller.
-        unsafe { self.library.get(name) }.map_err(|source| ModuleError::Symbol {
-            name: String::from_utf8_lossy(name).into_owned(),
-            source,
-        })
-    }
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageFormat {
@@ -439,18 +399,6 @@ impl ModuleMap {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ModuleError {
-    #[error("failed to load {path}", path = path.display())]
-    Load {
-        path: PathBuf,
-        #[source]
-        source: libloading::Error,
-    },
-    #[error("failed to resolve symbol {name}")]
-    Symbol {
-        name: String,
-        #[source]
-        source: libloading::Error,
-    },
     #[error("memory access failed")]
     Memory(#[from] MemoryError),
     #[error("foreign section lease validation failed")]
