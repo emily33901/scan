@@ -73,25 +73,14 @@ pub struct VTableSpec {
 /// Owned result of a vtable discovery operation.
 #[derive(Clone, Debug)]
 pub struct DiscoveredVTable {
-    object: Address,
     address_point: Address,
-    abi: CxxAbi,
     prefix: Box<[usize]>,
     entries: Box<[ExecutableAddress]>,
-    requested_slot: usize,
 }
 
 impl DiscoveredVTable {
-    pub const fn object(&self) -> Address {
-        self.object
-    }
-
     pub const fn address_point(&self) -> Address {
         self.address_point
-    }
-
-    pub const fn abi(&self) -> CxxAbi {
-        self.abi
     }
 
     /// Copied ABI words in address order, from the lowest address to `-1`.
@@ -102,15 +91,6 @@ impl DiscoveredVTable {
     /// Copied and validated function entries.
     pub fn entries(&self) -> &[ExecutableAddress] {
         &self.entries
-    }
-
-    pub const fn requested_slot(&self) -> usize {
-        self.requested_slot
-    }
-
-    pub fn requested_entry(&self) -> &ExecutableAddress {
-        // Construction checks the requested slot against the owned entry count.
-        &self.entries[self.requested_slot]
     }
 }
 
@@ -193,12 +173,9 @@ pub fn discover<M: DirectMemoryAccess + ?Sized>(
     }
 
     Ok(DiscoveredVTable {
-        object,
         address_point,
-        abi: spec.abi,
         prefix,
         entries: entries.into_boxed_slice(),
-        requested_slot: spec.slot,
     })
 }
 #[cfg(test)]
@@ -364,7 +341,7 @@ mod tests {
         assert_eq!(found.address_point(), fixture.address_point);
         assert_eq!(found.prefix(), &[0xaaaa]);
         assert_eq!(found.entries().len(), 2);
-        assert_eq!(found.requested_entry().address(), Address::new(LAST));
+        assert_eq!(found.entries()[1].address(), Address::new(LAST));
     }
 
     #[test]

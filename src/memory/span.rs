@@ -5,7 +5,7 @@ use std::mem::{align_of, size_of};
 use thiserror::Error;
 
 use super::{
-    Access, Address, AddressRange, DirectMemoryAccess, DirectMemoryScope, MemoryError, MemoryMap,
+    Access, Address, DirectMemoryAccess, DirectMemoryScope, MemoryError, MemoryMap,
     DEFAULT_MAX_REGIONS,
 };
 
@@ -206,18 +206,6 @@ impl ForeignSpan {
         self.byte_len
     }
 
-    pub const fn access(self) -> Access {
-        self.access
-    }
-
-    pub fn range(self) -> Option<AddressRange> {
-        if self.is_empty() {
-            None
-        } else {
-            AddressRange::new(self.begin, self.byte_len).ok()
-        }
-    }
-
     /// Copies one element under an established direct scope.
     pub fn read_scoped<T: bytemuck::AnyBitPattern, M: DirectMemoryAccess + ?Sized>(
         self,
@@ -226,25 +214,6 @@ impl ForeignSpan {
     ) -> Result<T, ForeignSpanError> {
         let address = self.element_address::<T>(index, Access::READ)?;
         scope.read_value(address).map_err(ForeignSpanError::Memory)
-    }
-
-    /// Copies one element into foreign storage under a direct scope.
-    ///
-    /// # Safety
-    ///
-    /// Replacing the element bytes must preserve host program invariants.
-    pub unsafe fn write_scoped<T: bytemuck::NoUninit, M: DirectMemoryAccess + ?Sized>(
-        self,
-        scope: &mut DirectMemoryScope<'_, M>,
-        index: usize,
-        value: &T,
-    ) -> Result<(), ForeignSpanError> {
-        let address = self.element_address::<T>(index, Access::WRITE)?;
-        let bytes = bytemuck::bytes_of(value);
-        // SAFETY: `element_address` proves the destination lies within the
-        // scope's validated writable span, and the caller guarantees that the
-        // replacement preserves the host program's invariants.
-        unsafe { scope.write_bytes_from(address, bytes) }.map_err(ForeignSpanError::Memory)
     }
 
     /// Performs one exact scoped transfer for the entire span.
@@ -419,9 +388,6 @@ pub enum ForeignSpanError {
     #[error("element address arithmetic overflowed")]
     AddressOverflow,
 }
-
-/// Concise alias for [`ForeignSpanError`].
-pub type SpanError = ForeignSpanError;
 
 #[cfg(test)]
 mod tests {
@@ -913,11 +879,6 @@ mod tests {
             }),
             Err(ForeignSpanError::BulkLengthMismatch { .. })
         ));
-        scoped(&memory, |scope| unsafe {
-            span.write_scoped(scope, 1, &77_u32)
-        })
-        .unwrap();
-        assert_eq!(elements[1], 77);
 
         let replacement = [1_u32, 2, 3];
         scoped(&memory, |scope| unsafe {

@@ -77,28 +77,8 @@ impl LoadedModule {
             .any(|mapped| mapped.contains_range(range))
     }
 
-    pub fn executable_sections(&self) -> impl Iterator<Item = &Section> {
-        self.sections
-            .iter()
-            .filter(|section| section.is_executable())
-    }
-
     pub fn section(&self, name: &str) -> Option<&Section> {
         self.sections.iter().find(|section| section.name == name)
-    }
-
-    pub fn scan_first_scoped<M: DirectMemoryAccess + ?Sized>(
-        &self,
-        scope: &DirectMemoryScope<'_, M>,
-        section: &Section,
-        pattern: &str,
-        offset: i64,
-        limits: ModuleLimits,
-    ) -> Result<Option<Address>, ModuleError> {
-        self.require_section(section)?;
-        scan_section(section, pattern, offset, limits, |address, bytes| {
-            scope.read_bytes_into(address, bytes)
-        })
     }
 
     pub fn scan_all_scoped<M: DirectMemoryAccess + ?Sized>(
@@ -110,7 +90,7 @@ impl LoadedModule {
         limits: ModuleLimits,
     ) -> Result<Vec<Address>, ModuleError> {
         self.require_section(section)?;
-        scan_section_all(section, pattern, offset, limits, |address, bytes| {
+        scan_section(section, pattern, offset, limits, |address, bytes| {
             scope.read_bytes_into(address, bytes)
         })
     }
@@ -195,12 +175,6 @@ pub struct ModuleMap {
 impl ModuleMap {
     pub fn modules(&self) -> &[LoadedModule] {
         &self.modules
-    }
-
-    pub fn module_containing(&self, address: Address) -> Option<&LoadedModule> {
-        self.modules
-            .iter()
-            .find(|module| module.contains_address(address))
     }
 
     pub fn find_by_path(&self, path: &Path) -> Option<&LoadedModule> {
@@ -1184,29 +1158,6 @@ fn scan_section<R>(
     offset: i64,
     limits: ModuleLimits,
     mut read: R,
-) -> Result<Option<Address>, ModuleError>
-where
-    R: FnMut(Address, &mut [u8]) -> Result<(), MemoryError>,
-{
-    if pattern.split_ascii_whitespace().next().is_none() {
-        return Err(ModuleError::Pattern {
-            message: "pattern is empty".into(),
-        });
-    }
-    let pattern = parse_pattern(pattern, limits.max_pattern_bytes)?;
-    let bytes = copy_section(section, limits, &mut read)?;
-    let result = matching_positions(&bytes, &pattern).next();
-    result
-        .map(|position| match_address(section, position, offset))
-        .transpose()
-}
-
-fn scan_section_all<R>(
-    section: &Section,
-    pattern: &str,
-    offset: i64,
-    limits: ModuleLimits,
-    mut read: R,
 ) -> Result<Vec<Address>, ModuleError>
 where
     R: FnMut(Address, &mut [u8]) -> Result<(), MemoryError>,
@@ -1488,7 +1439,7 @@ mod tests {
         };
         let module = parse_candidate(&candidate, ModuleLimits::default(), &mut read).unwrap();
         assert_eq!(module.sections[0].name, ".text");
-        let found = scan_section_all(
+        let found = scan_section(
             &module.sections[0],
             "aa bb",
             0,
@@ -1701,7 +1652,7 @@ mod tests {
             Ok(())
         };
         assert!(matches!(
-            scan_section_all(&section, "aa bb", 0, limits, &mut read),
+            scan_section(&section, "aa bb", 0, limits, &mut read),
             Err(ModuleError::ResultLimit { limit: 1 })
         ));
 
@@ -1778,11 +1729,8 @@ mod tests {
             format: ImageFormat::MachO64,
             sections: Vec::new(),
         };
-        let map = ModuleMap {
-            modules: vec![module],
-        };
-        assert!(map.module_containing(Address::new(0x1050)).is_some());
-        assert!(map.module_containing(Address::new(0x1800)).is_none());
+        assert!(module.contains_address(Address::new(0x1050)));
+        assert!(!module.contains_address(Address::new(0x1800)));
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]

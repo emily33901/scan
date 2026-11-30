@@ -22,13 +22,13 @@ use crate::module::{LoadedModule, Section};
 /// AArch64 instructions are four-byte aligned. x86 and x86-64 permit an
 /// instruction to begin at any byte address.
 #[cfg(target_arch = "aarch64")]
-pub const EXECUTABLE_ADDRESS_ALIGNMENT: usize = 4;
+const EXECUTABLE_ADDRESS_ALIGNMENT: usize = 4;
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-pub const EXECUTABLE_ADDRESS_ALIGNMENT: usize = 1;
+const EXECUTABLE_ADDRESS_ALIGNMENT: usize = 1;
 
 #[cfg(not(any(target_arch = "aarch64", target_arch = "x86", target_arch = "x86_64")))]
-pub const EXECUTABLE_ADDRESS_ALIGNMENT: usize = align_of::<usize>();
+const EXECUTABLE_ADDRESS_ALIGNMENT: usize = align_of::<usize>();
 
 /// Additional membership required of an executable address.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -37,28 +37,12 @@ pub enum ExecutablePolicy {
     /// Permit any currently executable mapping, including private JIT memory.
     #[default]
     AnyExecutable,
-    /// Require an address proven to be in a selected image snapshot.
-    Image(ModuleAddressPolicy),
-    /// Require an address proven to be in a selected module snapshot.
-    Module(ModuleAddressPolicy),
     /// Require membership in a section proven to belong to parsed module
     /// metadata. The opaque proof cannot be assembled from an arbitrary range.
     ExecutableSection(ExecutableSectionPolicy),
 }
 
 impl ExecutablePolicy {
-    /// Builds an image-membership policy for one address from copied, parsed
-    /// module metadata.
-    pub fn for_image(module: &LoadedModule, address: Address) -> Result<Self, FunctionError> {
-        Ok(Self::Image(ModuleAddressPolicy::new(module, address)?))
-    }
-
-    /// Builds a module-membership policy for one address from copied, parsed
-    /// module metadata.
-    pub fn for_module(module: &LoadedModule, address: Address) -> Result<Self, FunctionError> {
-        Ok(Self::Module(ModuleAddressPolicy::new(module, address)?))
-    }
-
     /// Builds a policy from an executable section in parsed module metadata.
     ///
     /// `section` must be an element of `module.sections`, not merely a caller-
@@ -100,36 +84,6 @@ impl ExecutablePolicy {
     }
 }
 
-/// Opaque proof that one address belonged to a copied module snapshot.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ModuleAddressPolicy {
-    module: ModuleId,
-    address: Address,
-}
-
-impl ModuleAddressPolicy {
-    fn new(module: &LoadedModule, address: Address) -> Result<Self, FunctionError> {
-        if !module.contains_address(address) {
-            return Err(FunctionError::AddressOutsideModule {
-                address,
-                module: module.id,
-            });
-        }
-        Ok(Self {
-            module: module.id,
-            address,
-        })
-    }
-
-    pub const fn module(self) -> ModuleId {
-        self.module
-    }
-
-    pub const fn address(self) -> Address {
-        self.address
-    }
-}
-
 /// Opaque proof that a range came from an executable section in parsed module
 /// metadata.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -139,25 +93,11 @@ pub struct ExecutableSectionPolicy {
     address: Address,
 }
 
-impl ExecutableSectionPolicy {
-    pub const fn module(self) -> ModuleId {
-        self.module
-    }
-
-    pub const fn range(self) -> AddressRange {
-        self.range
-    }
-
-    pub const fn address(self) -> Address {
-        self.address
-    }
-}
-
 /// An address that satisfied an executable policy when last validated.
 ///
 /// This value is a copied address, not a lease on its mapping. Use one of the
 /// `revalidate_*` methods immediately before converting or calling it.
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ExecutableAddress {
     address: Address,
     policy: ExecutablePolicy,
@@ -178,26 +118,12 @@ impl ExecutableAddress {
         self.address
     }
 
-    pub const fn policy(self) -> ExecutablePolicy {
-        self.policy
-    }
-
     /// Rechecks current permissions and policy under a direct-memory scope.
     pub fn revalidate_scope<M: DirectMemoryAccess + ?Sized>(
         &self,
         scope: &DirectMemoryScope<'_, M>,
     ) -> Result<(), FunctionError> {
         validate(scope.memory(), self.address, self.policy)
-    }
-}
-
-impl fmt::Debug for ExecutableAddress {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("ExecutableAddress")
-            .field("address", &self.address)
-            .field("policy", &self.policy)
-            .finish()
     }
 }
 
@@ -233,18 +159,6 @@ fn validate(
 
     match policy {
         ExecutablePolicy::AnyExecutable => Ok(()),
-        ExecutablePolicy::Image(proof) | ExecutablePolicy::Module(proof)
-            if proof.address == address =>
-        {
-            Ok(())
-        }
-        ExecutablePolicy::Image(proof) | ExecutablePolicy::Module(proof) => {
-            Err(FunctionError::PolicyAddressMismatch {
-                address,
-                authorized: proof.address,
-                module: proof.module,
-            })
-        }
         ExecutablePolicy::ExecutableSection(section)
             if section.address == address && section.range.contains(address) =>
         {
@@ -285,12 +199,6 @@ impl<Signature> FunctionAddress<Signature> {
 
     pub const fn address(self) -> Address {
         self.executable.address()
-    }
-
-    /// Returns the untyped code address without making an extra-indirection or
-    /// callable-signature claim.
-    pub fn as_code_ptr(self) -> *const () {
-        self.address().get() as *const ()
     }
 
     /// Converts the address into a function-pointer value.
@@ -371,12 +279,6 @@ impl VTableSlot {
     pub const fn index(self) -> usize {
         self.0
     }
-
-    pub fn byte_offset(self) -> Result<usize, FunctionError> {
-        self.0
-            .checked_mul(size_of::<usize>())
-            .ok_or(FunctionError::VTableOffsetOverflow { slot: self.0 })
-    }
 }
 
 /// Failures while validating or representing callable addresses.
@@ -388,22 +290,14 @@ pub enum FunctionError {
         #[source]
         source: MemoryError,
     },
-    #[error("address {address} was not in copied module snapshot {module:?}")]
-    AddressOutsideModule { address: Address, module: ModuleId },
+
     #[error("address {address} is outside section {range:?} of module {module:?}")]
     AddressOutsideSection {
         address: Address,
         module: ModuleId,
         range: AddressRange,
     },
-    #[error(
-        "policy for module {module:?} authorizes address {authorized}, not requested address {address}"
-    )]
-    PolicyAddressMismatch {
-        address: Address,
-        authorized: Address,
-        module: ModuleId,
-    },
+
     #[error(
         "executable-section policy for module {expected_module:?} authorizes {authorized} in {range:?}, not requested address {address}"
     )]
@@ -425,8 +319,7 @@ pub enum FunctionError {
     },
     #[error("vtable byte offset {offset} is not divisible by pointer width {pointer_width}")]
     InvalidVTableOffset { offset: usize, pointer_width: usize },
-    #[error("vtable slot {slot} overflows its byte offset")]
-    VTableOffsetOverflow { slot: usize },
+
     #[error(
         "callable signature layout ({size} bytes, alignment {alignment}) does not match pointer layout ({pointer_size} bytes, alignment {pointer_alignment})"
     )]
@@ -560,27 +453,23 @@ mod tests {
     }
 
     #[test]
-    fn stricter_policies_check_current_region_metadata() {
+    fn section_policy_checks_current_region_metadata() {
         let module = ModuleId(7);
         let parsed = parsed_module(module);
         let address = Address::new(0x1_0100);
-        let image_policy = ExecutablePolicy::for_image(&parsed, address).unwrap();
-        let module_policy = ExecutablePolicy::for_module(&parsed, address).unwrap();
         let section_policy =
             ExecutablePolicy::for_executable_section(&parsed, &parsed.sections[0], address)
                 .unwrap();
         // Production mapping backends do not need to synthesize module IDs or
         // classify mappings as images for copied module proof to remain useful.
         let memory = memory(Access::EXECUTE, RegionKind::Shared, None);
-        assert!(validated(&memory, address, image_policy).is_ok());
-        assert!(validated(&memory, address, module_policy).is_ok());
         assert!(validated(&memory, address, section_policy).is_ok());
 
         let wrong_address = Address::new(0x1_0110);
-        let wrong = validated(&memory, wrong_address, module_policy);
+        let wrong = validated(&memory, wrong_address, section_policy);
         assert!(matches!(
             wrong,
-            Err(FunctionError::PolicyAddressMismatch { .. })
+            Err(FunctionError::ExecutableSectionMismatch { .. })
         ));
     }
 
@@ -596,12 +485,6 @@ mod tests {
                 Address::new(0x1_0100)
             ),
             Err(FunctionError::SectionNotInModule { .. })
-        ));
-
-        let jit_address = Address::new(0x2_0100);
-        assert!(matches!(
-            ExecutablePolicy::for_module(&parsed, jit_address),
-            Err(FunctionError::AddressOutsideModule { .. })
         ));
 
         let section_address = Address::new(0x1_0100);
@@ -653,6 +536,5 @@ mod tests {
         .unwrap();
         let function = FunctionAddress::<Callback>::new(executable);
         assert_eq!(function.address(), Address::new(0x1_0100));
-        assert_eq!(function.as_code_ptr().addr(), 0x1_0100);
     }
 }
